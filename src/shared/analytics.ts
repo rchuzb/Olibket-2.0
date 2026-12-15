@@ -81,13 +81,23 @@ export function computeAnalytics(state: AppState): AnalyticsSnapshot {
   const estimatedFuelSavedL = Number(Math.max(0, estimatedUnoptimizedFuelL - totalFuelConsumedL).toFixed(2));
 
   const dieselPrice = state.emissionsConfig?.dieselPriceUzsPerLiter ?? DIESEL_PRICE_UZS_PER_L;
-  // Operational savings estimate: fuel saved * price + avoided empty-run driver overhead (35,000 UZS per completed trip)
+  const driverHourlyCost = state.emissionsConfig?.driverCostPerHourUzs ?? 45000;
+  const maintenancePerKm = state.emissionsConfig?.maintenanceCostPerKmUzs ?? 2400;
+  const maishiyVehicles = state.vehicles.filter((v) => v.type === 'Maishiy');
+  const avgFuelPer100Km =
+    maishiyVehicles.length > 0
+      ? maishiyVehicles.reduce((sum, v) => sum + v.fuelConsumptionPer100Km, 0) / maishiyVehicles.length
+      : 18.5;
+  const avoidedKm = avgFuelPer100Km > 0 ? (estimatedFuelSavedL / avgFuelPer100Km) * 100 : 0;
+  // Operational savings aligned with configurable diesel, maintenance, and driver cost parameters
   const estimatedOperationalSavingsUzs = Math.round(
-    estimatedFuelSavedL * dieselPrice + completedRoutes.length * 35000
+    estimatedFuelSavedL * dieselPrice +
+      avoidedKm * maintenancePerKm +
+      (avoidedKm / 26) * driverHourlyCost
   );
 
   const totalHouseholds = state.households.length;
-  const servedHouseholds = state.households.filter((h) => !h.requiresPickup || Boolean(h.lastConfirmedAt)).length;
+  const servedHouseholds = state.households.filter((h) => !h.requiresPickup).length;
   const serviceCoveragePercent =
     totalHouseholds > 0 ? Number(((servedHouseholds / totalHouseholds) * 100).toFixed(1)) : 0;
 
@@ -100,7 +110,7 @@ export function computeAnalytics(state: AppState): AnalyticsSnapshot {
 
   const mahallaBreakdown = state.mahallas.map((mah) => {
     const mHouseholds = state.households.filter((h) => h.mahallaId === mah.id);
-    const mServed = mHouseholds.filter((h) => !h.requiresPickup || Boolean(h.lastConfirmedAt)).length;
+    const mServed = mHouseholds.filter((h) => !h.requiresPickup).length;
 
     let collectedActualKg = 0;
     let collectedDemoKg = 0;
@@ -111,6 +121,12 @@ export function computeAnalytics(state: AppState): AnalyticsSnapshot {
         const w = stop.actualKg ?? stop.estimatedKg;
         if (route.source === 'DEMO') collectedDemoKg += w;
         else collectedActualKg += w;
+      }
+    }
+
+    for (const sp of state.specialOrders) {
+      if (sp.mahallaId === mah.id && (sp.status === 'Yakunlandi' || sp.status === 'Tasdiqlangan')) {
+        collectedActualKg += sp.actualKg ?? sp.estimatedKg;
       }
     }
 

@@ -84,9 +84,18 @@ export function buildPendingObligations(
   const obligations: PendingObligation[] = [];
   const addedHouseholds = new Set<string>();
 
-  // 1. Explicit pending resident requests (including preserved unfinished stops)
-  for (const req of state.requests) {
-    if (req.status !== 'Kutilmoqda') continue;
+  // 1. Explicit pending resident requests (including preserved unfinished stops), deduplicated per household
+  const pendingRequestsSorted = state.requests
+    .filter((req) => req.status === 'Kutilmoqda')
+    .sort((a, b) => {
+      if (Boolean(a.preservedFromRouteId) !== Boolean(b.preservedFromRouteId)) {
+        return a.preservedFromRouteId ? -1 : 1;
+      }
+      return Date.parse(a.mandatoryDeadline) - Date.parse(b.mandatoryDeadline);
+    });
+
+  for (const req of pendingRequestsSorted) {
+    if (addedHouseholds.has(req.householdId)) continue;
     if (activeTargetKeys.has(`xonadon:${req.householdId}`)) continue;
 
     const hh = householdMap.get(req.householdId);

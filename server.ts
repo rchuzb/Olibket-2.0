@@ -248,7 +248,19 @@ async function startServer() {
     const state = loadOrCreateSession(sid);
 
     // Clear previous unapproved 'Taklif' proposals before re-generating cleanly
+    const removedProposalIds = new Set(
+      state.routes.filter((r) => r.status === 'Taklif').map((r) => r.id)
+    );
     state.routes = state.routes.filter((r) => r.status !== 'Taklif');
+    if (removedProposalIds.size > 0) {
+      for (const r of state.routes) {
+        if (r.breakdownInfo?.proposedRecoveryRouteIds?.length) {
+          r.breakdownInfo.proposedRecoveryRouteIds = r.breakdownInfo.proposedRecoveryRouteIds.filter(
+            (pid) => !removedProposalIds.has(pid)
+          );
+        }
+      }
+    }
 
     const preferredVehicleId =
       typeof req.body?.preferredVehicleId === 'string' ? req.body.preferredVehicleId : undefined;
@@ -367,17 +379,19 @@ async function startServer() {
       vehicle.status = 'Faol';
     }
 
-    // If this approved route is a breakdown recovery proposal, mark source route & urgentQueue resolved
+    // Resolve any matching unresolved urgentQueue items covered by this approved route
+    const coveredTargets = new Set(route.stops.map((s) => `${s.kind}:${s.targetId}`));
+    for (const u of state.urgentQueue) {
+      if (!u.resolvedRouteId && coveredTargets.has(`${u.kind}:${u.targetId}`)) {
+        u.resolvedRouteId = route.id;
+      }
+    }
+
+    // If this approved route is a breakdown recovery proposal, mark source route reassigned
     if (route.recoveryForRouteId) {
       const broken = state.routes.find((r) => r.id === route.recoveryForRouteId);
       if (broken?.breakdownInfo && !broken.breakdownInfo.reassignedRouteId) {
         broken.breakdownInfo.reassignedRouteId = route.id;
-      }
-      const coveredTargets = new Set(route.stops.map((s) => `${s.kind}:${s.targetId}`));
-      for (const u of state.urgentQueue) {
-        if (!u.resolvedRouteId && coveredTargets.has(`${u.kind}:${u.targetId}`)) {
-          u.resolvedRouteId = route.id;
-        }
       }
     }
 
@@ -474,8 +488,19 @@ async function startServer() {
     const state = loadOrCreateSession(sid);
     const route = state.routes.find((r) => r.id === req.params.id);
     if (!route) return res.status(404).json({ error: 'Marshrut topilmadi.' });
+    if (route.status !== 'Taklif') {
+      return res.status(400).json({ error: 'Faqat taklif holatidagi marshrutni rad etish mumkin.' });
+    }
 
     route.status = 'RadEtilgan';
+    if (route.recoveryForRouteId) {
+      const broken = state.routes.find((r) => r.id === route.recoveryForRouteId);
+      if (broken?.breakdownInfo?.proposedRecoveryRouteIds?.length) {
+        broken.breakdownInfo.proposedRecoveryRouteIds = broken.breakdownInfo.proposedRecoveryRouteIds.filter(
+          (pid) => pid !== route.id
+        );
+      }
+    }
     for (const stop of route.stops) {
       if (stop.requestId) {
         const reqItem = state.requests.find((r) => r.id === stop.requestId);
@@ -579,7 +604,7 @@ async function startServer() {
           reqItem.collectedAt = nowIso;
         }
       } else {
-        // Also ensure household can confirm collection even if it came from schedule
+        // Ensure resident can confirm collection even if stop came from mandatory schedule
         const existingReq = state.requests.find(
           (r) => r.householdId === stop.targetId && (r.status === 'Rejalashtirilgan' || r.status === 'Kutilmoqda')
         );
@@ -587,6 +612,27 @@ async function startServer() {
           existingReq.status = 'YigibOlingan';
           existingReq.actualCollectedKg = actualKg;
           existingReq.collectedAt = nowIso;
+          existingReq.assignedRouteId = route.id;
+          stop.requestId = existingReq.id;
+        } else {
+          const createdReq = {
+            id: `req-sch-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+            householdId: stop.targetId,
+            mahallaId: stop.mahallaId,
+            streetId: stop.streetId,
+            estimatedKg: stop.estimatedKg,
+            quantityLabel: `${actualKg} kg (jadval yig‘imi)`,
+            notes: `${route.code} reysi bo‘yicha yig‘ib olindi`,
+            status: 'YigibOlingan' as const,
+            mandatoryDeadline: stop.mandatoryDeadline,
+            createdAt: nowIso,
+            assignedRouteId: route.id,
+            collectedAt: nowIso,
+            actualCollectedKg: actualKg,
+            source: 'HAQIQIY' as const,
+          };
+          state.requests.unshift(createdReq);
+          stop.requestId = createdReq.id;
         }
       }
       pushNotification(state, {
@@ -627,6 +673,9 @@ async function startServer() {
     }
     const stop = route.stops.find((s) => s.id === req.params.stopId);
     if (!stop) return res.status(404).json({ error: 'Nuqta topilmadi.' });
+    if (stop.status !== 'Kutilmoqda') {
+      return res.status(400).json({ error: 'Ushbu nuqta allaqachon qayta ishlangan.' });
+    }
 
     const nowIso = new Date().toISOString();
     stop.status = 'ChiqindiYoq';
@@ -726,6 +775,9 @@ async function startServer() {
     const state = loadOrCreateSession(sid);
     const route = state.routes.find((r) => r.id === req.params.id);
     if (!route) return res.status(404).json({ error: 'Reys topilmadi.' });
+    if (route.status !== 'Jarayonda' && route.status !== 'Tasdiqlangan') {
+      return res.status(400).json({ error: 'Faqat tasdiqlangan yoki jarayondagi reys uchun nosozlik qayd etish mumkin.' });
+    }
 
     const vehicle = state.vehicles.find((v) => v.id === route.vehicleId);
     if (!vehicle) return res.status(400).json({ error: 'Texnika topilmadi.' });
@@ -762,21 +814,34 @@ async function startServer() {
             reqItem.mandatoryDeadline = rem.mandatoryDeadline;
           }
         } else {
-          // Ensure preserved request record exists so original deadline stays first priority
-          state.requests.unshift({
-            id: `req-pres-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
-            householdId: rem.targetId,
-            mahallaId: rem.mahallaId,
-            streetId: rem.streetId,
-            estimatedKg: rem.estimatedKg,
-            quantityLabel: `${rem.estimatedKg} kg (saqlangan)`,
-            notes: `${route.code} reysidagi texnik nosozlikdan saqlangan majburiyat`,
-            status: 'Kutilmoqda',
-            mandatoryDeadline: rem.mandatoryDeadline,
-            createdAt: new Date().toISOString(),
-            preservedFromRouteId: route.id,
-            source: 'HAQIQIY',
-          });
+          // Reuse existing pending request for this household if present, otherwise create preserved record
+          const existingPending = state.requests.find(
+            (r) => r.householdId === rem.targetId && (r.status === 'Kutilmoqda' || r.status === 'Rejalashtirilgan')
+          );
+          if (existingPending) {
+            existingPending.status = 'Kutilmoqda';
+            existingPending.assignedRouteId = null;
+            existingPending.preservedFromRouteId = route.id;
+            existingPending.mandatoryDeadline = rem.mandatoryDeadline;
+            rem.requestId = existingPending.id;
+          } else {
+            const presReq = {
+              id: `req-pres-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+              householdId: rem.targetId,
+              mahallaId: rem.mahallaId,
+              streetId: rem.streetId,
+              estimatedKg: rem.estimatedKg,
+              quantityLabel: `${rem.estimatedKg} kg (saqlangan)`,
+              notes: `${route.code} reysidagi texnik nosozlikdan saqlangan majburiyat`,
+              status: 'Kutilmoqda' as const,
+              mandatoryDeadline: rem.mandatoryDeadline,
+              createdAt: new Date().toISOString(),
+              preservedFromRouteId: route.id,
+              source: 'HAQIQIY' as const,
+            };
+            state.requests.unshift(presReq);
+            rem.requestId = presReq.id;
+          }
         }
       } else if (rem.kind === 'biznes') {
         const contract = state.contracts.find((c) => c.id === rem.targetId);
@@ -811,7 +876,15 @@ async function startServer() {
       state.routes = [...recoveryPlan.proposedRecoveryRoutes, ...state.routes];
     }
     if (recoveryPlan.urgentQueueItems.length > 0) {
-      state.urgentQueue = [...recoveryPlan.urgentQueueItems, ...state.urgentQueue];
+      const existingUnresolvedKeys = new Set(
+        state.urgentQueue.filter((u) => !u.resolvedRouteId).map((u) => `${u.kind}:${u.targetId}`)
+      );
+      const freshUrgent = recoveryPlan.urgentQueueItems.filter(
+        (u) => !existingUnresolvedKeys.has(`${u.kind}:${u.targetId}`)
+      );
+      if (freshUrgent.length > 0) {
+        state.urgentQueue = [...freshUrgent, ...state.urgentQueue];
+      }
     }
 
     route.status = 'Buzilgan';
@@ -1012,7 +1085,23 @@ async function startServer() {
       vehicle.assignedMahallaIds = validIds;
     }
     if (driverId !== undefined) {
-      vehicle.driverId = driverId ? String(driverId) : null;
+      if (driverId === null || driverId === '') {
+        for (const d of state.drivers) {
+          if (d.assignedVehicleId === vehicle.id) d.assignedVehicleId = null;
+        }
+        vehicle.driverId = null;
+      } else {
+        const drv = state.drivers.find((d) => d.id === String(driverId));
+        if (!drv) return res.status(400).json({ error: 'Tanlangan haydovchi topilmadi.' });
+        for (const d of state.drivers) {
+          if (d.assignedVehicleId === vehicle.id && d.id !== drv.id) d.assignedVehicleId = null;
+        }
+        for (const v of state.vehicles) {
+          if (v.driverId === drv.id && v.id !== vehicle.id) v.driverId = null;
+        }
+        vehicle.driverId = drv.id;
+        drv.assignedVehicleId = vehicle.id;
+      }
     }
 
     const saved = saveSession(state);
@@ -1033,6 +1122,9 @@ async function startServer() {
     }
     if (typeof stir !== 'string' || !/^\d{9}$/.test(stir.trim())) {
       return res.status(400).json({ error: 'STIR raqami aniq 9 ta raqamdan iborat bo‘lishi kerak.' });
+    }
+    if (state.businesses.some((b) => b.stir === stir.trim())) {
+      return res.status(409).json({ error: 'Ushbu STIR raqamiga ega korxona allaqachon ro‘yxatdan o‘tgan.' });
     }
     const street = state.streets.find((s) => s.id === streetId);
     const mahalla = state.mahallas.find((m) => m.id === (mahallaId || street?.mahallaId));
@@ -1199,6 +1291,9 @@ async function startServer() {
     const state = loadOrCreateSession(sid);
     const order = state.specialOrders.find((o) => o.id === req.params.id);
     if (!order) return res.status(404).json({ error: 'Maxsus buyurtma topilmadi.' });
+    if (order.status !== 'Yangi' && order.status !== 'NarxTaklifQilindi') {
+      return res.status(400).json({ error: 'Faqat yangi yoki narx taklifi bosqichidagi buyurtmaga narx belgilash mumkin.' });
+    }
 
     const price = Number(req.body?.quotedPriceUzs);
     if (!Number.isFinite(price) || price < 50000) {
@@ -1251,6 +1346,9 @@ async function startServer() {
     const state = loadOrCreateSession(sid);
     const order = state.specialOrders.find((o) => o.id === req.params.id);
     if (!order) return res.status(404).json({ error: 'Buyurtma topilmadi.' });
+    if (order.status !== 'QabulQilindi') {
+      return res.status(400).json({ error: 'Texnika biriktirish uchun avval mijoz narx taklifini qabul qilishi shart.' });
+    }
 
     const vehicle = state.vehicles.find((v) => v.id === req.body?.vehicleId);
     if (!vehicle) return res.status(400).json({ error: 'Texnika topilmadi.' });
@@ -1286,6 +1384,9 @@ async function startServer() {
     const state = loadOrCreateSession(sid);
     const order = state.specialOrders.find((o) => o.id === req.params.id);
     if (!order) return res.status(404).json({ error: 'Buyurtma topilmadi.' });
+    if (order.status !== 'Tayinlandi') {
+      return res.status(400).json({ error: 'Faqat maxsus texnika tayinlangan buyurtmani yakunlash mumkin.' });
+    }
 
     const actualKg =
       req.body?.actualKg !== undefined && Number(req.body.actualKg) > 0
@@ -1501,6 +1602,9 @@ async function startServer() {
     if (!Number.isFinite(cap) || cap < 500) {
       return res.status(400).json({ error: 'Yuk sig‘imi kamida 500 kg bo‘lishi kerak.' });
     }
+    const validMahallaIds = Array.isArray(assignedMahallaIds)
+      ? assignedMahallaIds.filter((id) => state.mahallas.some((m) => m.id === id))
+      : [];
     state.vehicles.push({
       id: `veh-${Date.now()}`,
       plateNumber: plateNumber.trim().toUpperCase().slice(0, 20),
@@ -1510,9 +1614,7 @@ async function startServer() {
       currentLoadKg: 0,
       fuelConsumptionPer100Km: Number(fuelConsumptionPer100Km) > 0 ? Number(fuelConsumptionPer100Km) : 19.0,
       status: 'Faol',
-      assignedMahallaIds: Array.isArray(assignedMahallaIds) && assignedMahallaIds.length > 0
-        ? assignedMahallaIds
-        : state.mahallas.map((m) => m.id),
+      assignedMahallaIds: validMahallaIds.length > 0 ? validMahallaIds : state.mahallas.map((m) => m.id),
       sanitationCompanyId: state.sanitationCompanies[0]?.id ?? 'cmp-chilonzor-maxsus',
       driverId: null,
       isFull: false,
@@ -1529,19 +1631,29 @@ async function startServer() {
     if (typeof fullName !== 'string' || fullName.trim().length < 3) {
       return res.status(400).json({ error: 'Haydovchi F.I.Sh. ni kiriting.' });
     }
+    const targetVeh = assignedVehicleId
+      ? state.vehicles.find((v) => v.id === String(assignedVehicleId))
+      : null;
+    if (assignedVehicleId && !targetVeh) {
+      return res.status(400).json({ error: 'Tanlangan texnika topilmadi.' });
+    }
     const newDriver = {
       id: `drv-${Date.now()}`,
       fullName: fullName.trim().slice(0, 80),
       phone: typeof phone === 'string' && phone.trim() ? phone.trim().slice(0, 25) : '+998 90 123 45 67',
       licenseCategory: typeof licenseCategory === 'string' && licenseCategory.trim() ? licenseCategory.trim().slice(0, 20) : 'C',
       availability: 'Bosh' as const,
-      assignedVehicleId: assignedVehicleId ? String(assignedVehicleId) : null,
+      assignedVehicleId: targetVeh ? targetVeh.id : null,
       source: 'HAQIQIY' as const,
     };
     state.drivers.push(newDriver);
-    if (newDriver.assignedVehicleId) {
-      const veh = state.vehicles.find((v) => v.id === newDriver.assignedVehicleId);
-      if (veh) veh.driverId = newDriver.id;
+    if (targetVeh) {
+      for (const d of state.drivers) {
+        if (d.id !== newDriver.id && d.assignedVehicleId === targetVeh.id) {
+          d.assignedVehicleId = null;
+        }
+      }
+      targetVeh.driverId = newDriver.id;
     }
     res.status(201).json(buildPayload(saveSession(state)));
   });

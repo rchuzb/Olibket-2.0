@@ -197,8 +197,8 @@ export function BusinessDashboard({ state, onSync, onError }: BusinessDashboardP
           )}
         </div>
 
-        <div className="flex flex-wrap items-end gap-3">
-          <div>
+        <div className="flex flex-wrap items-end gap-3 max-w-full">
+          <div className="w-full sm:w-auto min-w-0">
             <label htmlFor="biz-select" className="block text-xs font-medium text-[#42584C] mb-1">
               Korxonani tanlash ({state.businesses.length})
             </label>
@@ -206,7 +206,7 @@ export function BusinessDashboard({ state, onSync, onError }: BusinessDashboardP
               id="biz-select"
               value={selectedBiz?.id ?? ''}
               onChange={(e) => setSelectedBizId(e.target.value)}
-              className="h-10 px-3 text-sm bg-white border border-[#C9DDD0] rounded-lg"
+              className="h-10 w-full sm:w-auto max-w-full px-3 text-sm bg-white border border-[#C9DDD0] rounded-lg"
             >
               {state.businesses.map((b) => (
                 <option key={b.id} value={b.id}>
@@ -228,7 +228,7 @@ export function BusinessDashboard({ state, onSync, onError }: BusinessDashboardP
       </div>
 
       {/* Tabs */}
-      <div className="flex items-center gap-1 p-1 bg-[#EEF5F0] rounded-lg border border-[#DCE7E0] w-fit">
+      <div className="flex flex-wrap items-center gap-1 p-1 bg-[#EEF5F0] rounded-lg border border-[#DCE7E0] w-fit max-w-full">
         <button
           type="button"
           onClick={() => setActiveTab('contracts')}

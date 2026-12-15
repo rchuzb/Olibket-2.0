@@ -204,3 +204,84 @@ test('environmental impact and regional overview enforce documented CO2 factor a
   assert.equal(regional.mahallaCompliance.length, 2);
   assert.equal(regional.districtSummary.totalHouseholds, 300);
 });
+
+test('buildPendingObligations deduplicates multiple pending requests for the same household', () => {
+  const baseMs = Date.parse('2026-12-15T08:00:00Z');
+  const state = createSeedState('test-session-dedupe', baseMs);
+  const targetHhId = 'hh-str-bogishamol-060';
+
+  state.requests.push(
+    {
+      id: 'req-dup-late',
+      householdId: targetHhId,
+      mahallaId: 'mah-yunusobod-4',
+      streetId: 'str-bogishamol',
+      estimatedKg: 50,
+      quantityLabel: '50 kg',
+      notes: 'Kechroq so‘rov',
+      status: 'Kutilmoqda',
+      mandatoryDeadline: '2026-12-15T18:00:00.000Z',
+      createdAt: '2026-12-15T08:00:00.000Z',
+      source: 'HAQIQIY',
+    },
+    {
+      id: 'req-dup-early',
+      householdId: targetHhId,
+      mahallaId: 'mah-yunusobod-4',
+      streetId: 'str-bogishamol',
+      estimatedKg: 65,
+      quantityLabel: '65 kg',
+      notes: 'Avvalgi muddat',
+      status: 'Kutilmoqda',
+      mandatoryDeadline: '2026-12-15T10:00:00.000Z',
+      createdAt: '2026-12-15T07:00:00.000Z',
+      source: 'HAQIQIY',
+    }
+  );
+
+  const obligations = buildPendingObligations(state, { nowMs: baseMs });
+  const matches = obligations.filter((o) => o.kind === 'xonadon' && o.targetId === targetHhId);
+  assert.equal(matches.length, 1, 'Household must appear at most once in pending obligations');
+  assert.equal(matches[0].requestId, 'req-dup-early', 'Earlier deadline request must take precedence');
+});
+
+test('analytics and regional overview keep coverage and special waste weight totals strictly consistent', () => {
+  const baseMs = Date.parse('2026-12-15T08:00:00Z');
+  const state = createSeedState('test-session-parity', baseMs);
+
+  // Mark one previously confirmed household as requiring pickup again -> served count must drop by 1
+  const previouslyServed = state.households.find((h) => !h.requiresPickup)!;
+  previouslyServed.lastConfirmedAt = '2026-12-14T10:00:00.000Z';
+  const before = computeAnalytics(state);
+  previouslyServed.requiresPickup = true;
+  const after = computeAnalytics(state);
+  assert.equal(after.servedHouseholds, before.servedHouseholds - 1);
+
+  // Add a completed special waste order -> top-level, mahalla breakdown, and regional company totals must all match
+  state.specialOrders.push({
+    id: 'spc-test-1',
+    requesterType: 'Aholi',
+    requesterId: previouslyServed.id,
+    requesterName: previouslyServed.ownerName,
+    address: 'Chilonzor 7-mavze',
+    mahallaId: 'mah-chilonzor-7',
+    wasteType: 'Qurilish',
+    description: 'Ta’mir qoldiqlari',
+    estimatedKg: 900,
+    actualKg: 950,
+    status: 'Tasdiqlangan',
+    createdAt: '2026-12-15T07:00:00.000Z',
+    source: 'HAQIQIY',
+  });
+
+  const analytics = computeAnalytics(state);
+  const regional = computeRegionalOverview(state, baseMs);
+  const mahallaSum = analytics.mahallaBreakdown.reduce((s, m) => s + m.collectedActualKg, 0);
+  const companySum = regional.companies.reduce((s, c) => s + c.actualWasteCollectedKg, 0);
+
+  assert.equal(analytics.actualMeasuredWeightKg, 950);
+  assert.equal(mahallaSum, 950);
+  assert.equal(companySum, 950);
+  assert.equal(regional.districtSummary.actualWasteCollectedKg, 950);
+});
+

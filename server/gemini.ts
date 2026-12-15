@@ -2,6 +2,7 @@ import {
   GoogleGenAI,
   Type,
   ThinkingLevel,
+  FunctionCallingConfigMode,
   type FunctionDeclaration,
 } from '@google/genai';
 import type {
@@ -53,6 +54,9 @@ function getClient(): GoogleGenAI | null {
 
 function formatGeminiError(err: unknown): string {
   const rawMsg = err instanceof Error ? err.message : String(err);
+  if (rawMsg.includes('429') || rawMsg.includes('RESOURCE_EXHAUSTED')) {
+    return 'Gemini API daqiqalik so‘rov chegarasiga (429) yetdi. Deterministik funksiyalar orqali aniq hisob-kitoblar bajarildi — bir necha soniyadan so‘ng qayta sinashingiz mumkin.';
+  }
   if (rawMsg.includes('503') || rawMsg.includes('UNAVAILABLE') || rawMsg.includes('TIMEOUT')) {
     return 'Gemini AI xizmati hozir vaqtincha yuqori yuklamada (503). Deterministik funksiyalar orqali aniq hisob-kitoblar bajarildi — bir necha soniyadan so‘ng qayta sinashingiz mumkin.';
   }
@@ -119,7 +123,7 @@ export async function analyzeDispatchPlanWithGemini(
     proposedRoutes: routeSummary,
   };
 
-  const maxAttempts = 2;
+  const maxAttempts = 1;
   let lastError: unknown = null;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -155,7 +159,7 @@ export async function analyzeDispatchPlanWithGemini(
           },
         }),
         new Promise<never>((_, reject) =>
-          setTimeout(() => reject(new Error('TIMEOUT_503')), 9000)
+          setTimeout(() => reject(new Error('TIMEOUT_503')), 12000)
         ),
       ]);
 
@@ -180,7 +184,7 @@ export async function analyzeDispatchPlanWithGemini(
     } catch (err) {
       lastError = err;
       const msg = err instanceof Error ? err.message : String(err);
-      const isTransient = msg.includes('503') || msg.includes('UNAVAILABLE') || msg.includes('429');
+      const isTransient = msg.includes('503') || msg.includes('UNAVAILABLE');
       if (isTransient && attempt < maxAttempts) {
         await new Promise((r) => setTimeout(r, 600));
         continue;
@@ -569,10 +573,15 @@ export async function runVirtualDispatcherCopilot(
           systemInstruction,
           thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
           tools,
+          toolConfig: {
+            functionCallingConfig: {
+              mode: FunctionCallingConfigMode.ANY,
+            },
+          },
         },
       }),
       new Promise<never>((_, reject) =>
-        setTimeout(() => reject(new Error('TIMEOUT_503')), 10000)
+        setTimeout(() => reject(new Error('TIMEOUT_503')), 12000)
       ),
     ]);
 
@@ -612,10 +621,15 @@ export async function runVirtualDispatcherCopilot(
             systemInstruction,
             thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
             tools,
+            toolConfig: {
+              functionCallingConfig: {
+                mode: FunctionCallingConfigMode.NONE,
+              },
+            },
           },
         }),
         new Promise<never>((_, reject) =>
-          setTimeout(() => reject(new Error('TIMEOUT_503')), 10000)
+          setTimeout(() => reject(new Error('TIMEOUT_503')), 12000)
         ),
       ]);
 
@@ -642,7 +656,7 @@ export async function runVirtualDispatcherCopilot(
       text: finalText,
       createdAt: new Date().toISOString(),
       provider: 'Gemini',
-      toolsCalled: toolsCalled.length > 0 ? Array.from(new Set(toolsCalled)) : ['analyzeDemandAndOverdue'],
+      toolsCalled: Array.from(new Set(toolsCalled)),
       economicSummary: `Teng qamrovda ${econ.tripsSaved} ta reys, ${econ.fuelSavedL} L dizel, ${Number(econ.operationalSavingsUzs).toLocaleString('uz-UZ')} so‘m va ${econ.co2AvoidedKg} kg CO2 tejalishi (PROGNOZ).`,
       riskAlerts,
       proposal: deriveCopilotProposal(userMessage, state),

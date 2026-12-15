@@ -105,10 +105,9 @@ export function MahallaHeatmapPage({ state }: MahallaHeatmapPageProps) {
         dashArray: '6 4',
       }).addTo(layer);
 
-      zone.bindTooltip(
-        `${mh.mahallaName} (${mh.statusLabelUz}) · ${formatKg(mh.estimatedWasteKg)}`,
-        { sticky: true }
-      );
+      const zoneTooltip = document.createElement('span');
+      zoneTooltip.textContent = `${mh.mahallaName} (${mh.statusLabelUz}) · ${formatKg(mh.estimatedWasteKg)}`;
+      zone.bindTooltip(zoneTooltip, { sticky: true });
       zone.on('click', () => {
         setSelectedKind('mahalla');
         setSelectedId(mh.mahallaId);
@@ -129,10 +128,9 @@ export function MahallaHeatmapPage({ state }: MahallaHeatmapPageProps) {
         opacity: 0.92,
       }).addTo(layer);
 
-      line.bindTooltip(
-        `${st.streetName} — ${st.statusLabelUz} (${formatKg(st.estimatedWasteKg)})`,
-        { sticky: true }
-      );
+      const streetTooltip = document.createElement('span');
+      streetTooltip.textContent = `${st.streetName} — ${st.statusLabelUz} (${formatKg(st.estimatedWasteKg)})`;
+      line.bindTooltip(streetTooltip, { sticky: true });
       line.on('click', () => {
         setSelectedKind('street');
         setSelectedId(st.streetId);

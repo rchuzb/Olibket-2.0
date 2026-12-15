@@ -130,7 +130,7 @@ export function DriverDashboard({ state, onSync, onError }: DriverDashboardProps
             id="drv-select"
             value={driver.id}
             onChange={(e) => setSelectedDriverId(e.target.value)}
-            className="h-10 px-3 text-sm bg-white border border-[#C9DDD0] rounded-lg"
+            className="h-10 w-full sm:w-auto max-w-full px-3 text-sm bg-white border border-[#C9DDD0] rounded-lg"
           >
             {state.drivers.map((d) => {
               const v = state.vehicles.find((vv) => vv.driverId === d.id || vv.id === d.assignedVehicleId);
@@ -226,7 +226,7 @@ export function DriverDashboard({ state, onSync, onError }: DriverDashboardProps
             id="unload-fac"
             value={unloadFacility}
             onChange={(e) => setUnloadFacility(e.target.value)}
-            className="h-8 px-2.5 text-xs bg-[#F7FAF8] border border-[#C9DDD0] rounded-lg"
+            className="h-8 max-w-full px-2.5 text-xs bg-[#F7FAF8] border border-[#C9DDD0] rounded-lg"
           >
             <option value="Toshkent Maxsustrans markaziy poligoni">
               Toshkent Maxsustrans markaziy poligoni

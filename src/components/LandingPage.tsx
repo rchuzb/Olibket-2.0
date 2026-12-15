@@ -18,8 +18,11 @@ interface LandingPageProps {
   onSelectRole: (role: RoleId) => void;
 }
 
-const HERO_IMG = '/src/assets/images/hero_olibket_fleet_1797327882486.jpg';
-const SPECIAL_IMG = '/src/assets/images/special_waste_service_1797327881225.jpg';
+import heroImg from '../assets/images/hero_olibket_fleet_1797327882486.jpg';
+import specialImg from '../assets/images/special_waste_service_1797327881225.jpg';
+
+const HERO_IMG = heroImg;
+const SPECIAL_IMG = specialImg;
 
 const ROLE_CARDS: Array<{
   id: RoleId;

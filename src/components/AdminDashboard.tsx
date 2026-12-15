@@ -208,7 +208,7 @@ export function AdminDashboard({ state, analytics, onSync, onError }: AdminDashb
       </div>
 
       {/* Tabs */}
-      <div className="flex flex-wrap items-center gap-1 p-1 bg-[#EEF5F0] rounded-lg border border-[#DCE7E0] w-fit">
+      <div className="flex flex-wrap items-center gap-1 p-1 bg-[#EEF5F0] rounded-lg border border-[#DCE7E0] w-fit max-w-full">
         {[
           { id: 'analytics' as const, label: 'Analitika va hisobotlar' },
           { id: 'territory' as const, label: `Mahalla va xonadonlar (${state.households.length})` },
@@ -290,7 +290,8 @@ export function AdminDashboard({ state, analytics, onSync, onError }: AdminDashb
               <h2 className="font-display text-base font-bold text-[#0F1F17]">
                 Ma’lumot turlarini aniq ajratish (Shaffoflik jadvali)
               </h2>
-              <table className="w-full text-left text-xs">
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
                 <thead className="bg-[#F7FAF8] text-[#526B5D] border-b border-[#E7F0EA]">
                   <tr>
                     <th className="py-2 px-3 font-medium">Ko‘rsatkich</th>
@@ -335,7 +336,8 @@ export function AdminDashboard({ state, analytics, onSync, onError }: AdminDashb
                     </td>
                   </tr>
                 </tbody>
-              </table>
+                </table>
+              </div>
             </section>
 
             <section className="lg:col-span-6 bg-white border border-[#DCE7E0] rounded-xl p-6 space-y-4">

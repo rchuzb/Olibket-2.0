@@ -218,8 +218,8 @@ export function HouseholdDashboard({ state, onSync, onError }: HouseholdDashboar
           </p>
         </div>
 
-        <div className="flex flex-wrap items-end gap-3">
-          <div>
+        <div className="flex flex-wrap items-end gap-3 max-w-full">
+          <div className="w-full sm:w-auto min-w-0">
             <label htmlFor="hh-street-select" className="block text-xs font-medium text-[#42584C] mb-1">
               Ko‘chani tanlash
             </label>
@@ -227,7 +227,7 @@ export function HouseholdDashboard({ state, onSync, onError }: HouseholdDashboar
               id="hh-street-select"
               value={selectedStreetId}
               onChange={(e) => handleStreetChange(e.target.value)}
-              className="h-10 px-3 text-sm bg-white border border-[#C9DDD0] rounded-lg focus:outline-none focus:border-[#15803D]"
+              className="h-10 w-full sm:w-auto max-w-full px-3 text-sm bg-white border border-[#C9DDD0] rounded-lg focus:outline-none focus:border-[#15803D]"
             >
               {state.streets.map((s) => {
                 const m = state.mahallas.find((mm) => mm.id === s.mahallaId);
@@ -240,7 +240,7 @@ export function HouseholdDashboard({ state, onSync, onError }: HouseholdDashboar
             </select>
           </div>
 
-          <div>
+          <div className="w-full sm:w-auto min-w-0">
             <label htmlFor="hh-select" className="block text-xs font-medium text-[#42584C] mb-1">
               Xonadon (75 ta)
             </label>
@@ -248,7 +248,7 @@ export function HouseholdDashboard({ state, onSync, onError }: HouseholdDashboar
               id="hh-select"
               value={household.id}
               onChange={(e) => setSelectedHouseholdId(e.target.value)}
-              className="h-10 px-3 text-sm bg-white border border-[#C9DDD0] rounded-lg focus:outline-none focus:border-[#15803D]"
+              className="h-10 w-full sm:w-auto max-w-full px-3 text-sm bg-white border border-[#C9DDD0] rounded-lg focus:outline-none focus:border-[#15803D]"
             >
               {streetHouseholds.map((h) => (
                 <option key={h.id} value={h.id}>
@@ -311,7 +311,7 @@ export function HouseholdDashboard({ state, onSync, onError }: HouseholdDashboar
       </div>
 
       {/* Sub-navigation Tabs */}
-      <div className="flex items-center gap-1 p-1 bg-[#EEF5F0] rounded-lg border border-[#DCE7E0] w-fit">
+      <div className="flex flex-wrap items-center gap-1 p-1 bg-[#EEF5F0] rounded-lg border border-[#DCE7E0] w-fit max-w-full">
         <button
           type="button"
           onClick={() => setActiveTab('requests')}

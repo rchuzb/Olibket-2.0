@@ -76,9 +76,7 @@ export function computeRegionalOverview(
     const cHouseholds = state.households.filter((h) => mahallaIds.has(h.mahallaId));
     const hhIds = new Set(cHouseholds.map((h) => h.id));
 
-    const servedHouseholds = cHouseholds.filter(
-      (h) => !h.requiresPickup || Boolean(h.lastConfirmedAt)
-    ).length;
+    const servedHouseholds = cHouseholds.filter((h) => !h.requiresPickup).length;
     const actualCoveragePercent =
       cHouseholds.length > 0
         ? Number(((servedHouseholds / cHouseholds.length) * 100).toFixed(1))
@@ -112,6 +110,11 @@ export function computeRegionalOverview(
         else actualWasteCollectedKg += w;
       }
     }
+    for (const sp of state.specialOrders) {
+      if (mahallaIds.has(sp.mahallaId) && (sp.status === 'Yakunlandi' || sp.status === 'Tasdiqlangan')) {
+        actualWasteCollectedKg += sp.actualKg ?? sp.estimatedKg;
+      }
+    }
 
     return {
       companyId: company.id,
@@ -141,9 +144,7 @@ export function computeRegionalOverview(
     const mahObj = state.mahallas.find((m) => m.id === mh.mahallaId);
     const company = state.sanitationCompanies.find((c) => c.id === mahObj?.sanitationCompanyId);
     const mHouseholds = state.households.filter((h) => h.mahallaId === mh.mahallaId);
-    const mServed = mHouseholds.filter(
-      (h) => !h.requiresPickup || Boolean(h.lastConfirmedAt)
-    ).length;
+    const mServed = mHouseholds.filter((h) => !h.requiresPickup).length;
     const coveragePercent =
       mHouseholds.length > 0 ? Number(((mServed / mHouseholds.length) * 100).toFixed(1)) : 0;
 
@@ -161,9 +162,7 @@ export function computeRegionalOverview(
   });
 
   const totalHouseholds = state.households.length;
-  const totalServed = state.households.filter(
-    (h) => !h.requiresPickup || Boolean(h.lastConfirmedAt)
-  ).length;
+  const totalServed = state.households.filter((h) => !h.requiresPickup).length;
 
   return {
     generatedAt: new Date(nowMs).toISOString(),
