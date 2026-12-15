@@ -1,0 +1,6 @@
+{
+  "name": "OlibKet",
+  "description": "OlibKet — Toza ko‘cha. Aniq xizmat. O‘zbekiston uchun sun’iy intellekt asosidagi chiqindi yig‘ish va logistika boshqaruv platformasi.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

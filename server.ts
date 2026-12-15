@@ -1,0 +1,1607 @@
+import 'dotenv/config';
+import express, { type Request, type Response, type NextFunction } from 'express';
+import path from 'node:path';
+import {
+  generateSessionId,
+  isValidSessionId,
+  loadOrCreateSession,
+  resetSession,
+  saveSession,
+} from './server/store.ts';
+import {
+  analyzeDispatchPlanWithGemini,
+  runVirtualDispatcherCopilot,
+} from './server/gemini.ts';
+import {
+  buildBreakdownRecoveryProposals,
+  buildPendingObligations,
+  canLoadStopOnVehicle,
+  generateCapacityAwareRoutes,
+  recommendAlternativeVehicles,
+} from './src/shared/planner.ts';
+import { computeAnalytics } from './src/shared/analytics.ts';
+import { computeRegionalOverview } from './src/shared/regional.ts';
+import type {
+  AppState,
+  BusinessLegalType,
+  ContractFrequency,
+  ContractStatus,
+  RoutePlan,
+  SpecialWasteType,
+  VehicleStatus,
+} from './src/shared/types.ts';
+
+const PORT = Number(process.env.PORT) || 3000;
+const COOKIE_NAME = 'olibket_session';
+
+function parseCookies(header?: string): Record<string, string> {
+  const result: Record<string, string> = {};
+  if (!header) return result;
+  for (const part of header.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    const key = part.slice(0, idx).trim();
+    const val = decodeURIComponent(part.slice(idx + 1).trim());
+    result[key] = val;
+  }
+  return result;
+}
+
+function getOrIssueSessionId(req: Request, res: Response): string {
+  const cookies = parseCookies(req.headers.cookie);
+  const headerSid = req.headers['x-olibket-session'];
+
+  let sessionId = '';
+  if (isValidSessionId(cookies[COOKIE_NAME])) {
+    sessionId = cookies[COOKIE_NAME];
+  } else if (isValidSessionId(headerSid)) {
+    sessionId = headerSid;
+  } else {
+    sessionId = generateSessionId();
+  }
+
+  const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https';
+  const cookieAttrs = isHttps
+    ? `${COOKIE_NAME}=${encodeURIComponent(sessionId)}; Path=/; HttpOnly; Secure; SameSite=None; Partitioned; Max-Age=2592000`
+    : `${COOKIE_NAME}=${encodeURIComponent(sessionId)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000`;
+
+  res.setHeader('Set-Cookie', cookieAttrs);
+  return sessionId;
+}
+
+function buildPayload(state: AppState) {
+  return {
+    state,
+    analytics: computeAnalytics(state),
+    pendingObligationsCount: buildPendingObligations(state).length,
+  };
+}
+
+function pushNotification(
+  state: AppState,
+  notif: Omit<AppState['notifications'][number], 'id' | 'createdAt' | 'read'>
+) {
+  state.notifications.unshift({
+    id: `ntf-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    createdAt: new Date().toISOString(),
+    read: false,
+    ...notif,
+  });
+  if (state.notifications.length > 60) {
+    state.notifications = state.notifications.slice(0, 60);
+  }
+}
+
+function requireCsrfHeader(req: Request, res: Response, next: NextFunction) {
+  if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') {
+    return next();
+  }
+  if (req.headers['x-requested-with'] !== 'OlibKet-Client') {
+    return res.status(403).json({ error: 'Xavfsizlik tekshiruvi: X-Requested-With sarlavhasi talab qilinadi.' });
+  }
+  return next();
+}
+
+async function startServer() {
+  const app = express();
+  app.set('trust proxy', 1);
+  app.use(express.json({ limit: '1mb' }));
+
+  app.use('/api', requireCsrfHeader);
+
+  // 1. State & Session endpoints
+  app.get('/api/state', (req, res) => {
+    const sid = getOrIssueSessionId(req, res);
+    const state = loadOrCreateSession(sid);
+    res.json(buildPayload(state));
+  });
+
+  app.post('/api/session/reset', (req, res) => {
+    const sid = getOrIssueSessionId(req, res);
+    const state = resetSession(sid);
+    res.json(buildPayload(state));
+  });
+
+  // 2. Household (Aholi) endpoints
+  app.post('/api/requests', (req, res) => {
+    const sid = getOrIssueSessionId(req, res);
+    const state = loadOrCreateSession(sid);
+    const { householdId, estimatedKg, quantityLabel, notes } = req.body ?? {};
+
+    const household = state.households.find((h) => h.id === householdId);
+    if (!household) {
+      return res.status(400).json({ error: 'Tanlangan xonadon topilmadi.' });
+    }
+    const kg = Number(estimatedKg);
+    if (!Number.isFinite(kg) || kg < 5 || kg > 2000) {
+      return res.status(400).json({ error: 'Taxminiy chiqindi vazni 5 kg dan 2 000 kg gacha bo‘lishi kerak.' });
+    }
+
+    const now = new Date();
+    const deadline = new Date(now.getTime() + 6 * 3600 * 1000).toISOString();
+    const newReq = {
+      id: `req-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      householdId: household.id,
+      mahallaId: household.mahallaId,
+      streetId: household.streetId,
+      estimatedKg: Math.round(kg),
+      quantityLabel:
+        typeof quantityLabel === 'string' && quantityLabel.trim()
+          ? quantityLabel.trim().slice(0, 80)
+          : `${Math.round(kg)} kg`,
+      notes: typeof notes === 'string' ? notes.trim().slice(0, 300) : '',
+      status: 'Kutilmoqda' as const,
+      mandatoryDeadline: deadline,
+      createdAt: now.toISOString(),
+      source: 'HAQIQIY' as const,
+    };
+
+    state.requests.unshift(newReq);
+    household.requiresPickup = true;
+    household.mandatoryDeadline = deadline;
+
+    const street = state.streets.find((s) => s.id === household.streetId);
+    pushNotification(state, {
+      targetRole: 'dispetcher',
+      title: 'Yangi aholi so‘rovi',
+      message: `${street?.name ?? ''}, ${household.houseNumber}-uy (${household.ownerName}) — ${newReq.estimatedKg} kg chiqindi olib ketish so‘rovi yubordi.`,
+      relatedId: newReq.id,
+    });
+    pushNotification(state, {
+      targetRole: 'aholi',
+      householdId: household.id,
+      title: 'So‘rovingiz qabul qilindi',
+      message: `${newReq.estimatedKg} kg chiqindi olib ketish so‘rovingiz AI dispetcher navbatiga kiritildi.`,
+      relatedId: newReq.id,
+    });
+
+    const saved = saveSession(state);
+    res.status(201).json({ request: newReq, ...buildPayload(saved) });
+  });
+
+  app.post('/api/requests/:id/confirm', (req, res) => {
+    const sid = getOrIssueSessionId(req, res);
+    const state = loadOrCreateSession(sid);
+    const target = state.requests.find((r) => r.id === req.params.id);
+    if (!target) {
+      return res.status(404).json({ error: 'So‘rov topilmadi.' });
+    }
+    if (target.status !== 'YigibOlingan' && target.status !== 'Tasdiqlangan') {
+      return res.status(400).json({ error: 'Faqat haydovchi tomonidan olib ketilgan so‘rovni tasdiqlash mumkin.' });
+    }
+
+    const nowIso = new Date().toISOString();
+    target.status = 'Tasdiqlangan';
+    target.confirmedByResidentAt = nowIso;
+
+    const hh = state.households.find((h) => h.id === target.householdId);
+    if (hh) {
+      hh.lastConfirmedAt = nowIso;
+      hh.requiresPickup = false;
+    }
+
+    pushNotification(state, {
+      targetRole: 'admin',
+      title: 'Aholi yig‘imni tasdiqladi',
+      message: `${hh?.ownerName ?? target.householdId} chiqindi olib ketilganini (${target.actualCollectedKg ?? target.estimatedKg} kg) tasdiqladi. Hisobotlar yangilandi.`,
+      relatedId: target.id,
+    });
+
+    const saved = saveSession(state);
+    res.json(buildPayload(saved));
+  });
+
+  app.post('/api/complaints', (req, res) => {
+    const sid = getOrIssueSessionId(req, res);
+    const state = loadOrCreateSession(sid);
+    const { householdId, category, description } = req.body ?? {};
+    const hh = state.households.find((h) => h.id === householdId);
+    if (!hh) return res.status(400).json({ error: 'Xonadon topilmadi.' });
+    if (typeof description !== 'string' || description.trim().length < 5) {
+      return res.status(400).json({ error: 'Shikoyat matni kamida 5 ta belgidan iborat bo‘lishi kerak.' });
+    }
+
+    const complaint = {
+      id: `cmp-${Date.now()}`,
+      householdId: hh.id,
+      category: typeof category === 'string' && category.trim() ? category.trim().slice(0, 60) : 'Xizmat sifati',
+      description: description.trim().slice(0, 500),
+      status: 'Ochiq' as const,
+      createdAt: new Date().toISOString(),
+      source: 'HAQIQIY' as const,
+    };
+    state.complaints.unshift(complaint);
+    pushNotification(state, {
+      targetRole: 'admin',
+      title: 'Yangi aholi shikoyati',
+      message: `${hh.ownerName} (${complaint.category}): ${complaint.description.slice(0, 90)}`,
+      relatedId: complaint.id,
+    });
+
+    const saved = saveSession(state);
+    res.status(201).json(buildPayload(saved));
+  });
+
+  // 3. AI Dispatcher endpoints
+  app.post('/api/dispatcher/plan', async (req, res) => {
+    const sid = getOrIssueSessionId(req, res);
+    const state = loadOrCreateSession(sid);
+
+    // Clear previous unapproved 'Taklif' proposals before re-generating cleanly
+    state.routes = state.routes.filter((r) => r.status !== 'Taklif');
+
+    const preferredVehicleId =
+      typeof req.body?.preferredVehicleId === 'string' ? req.body.preferredVehicleId : undefined;
+    const includeScheduledHouseholds =
+      typeof req.body?.includeScheduledHouseholds === 'boolean'
+        ? req.body.includeScheduledHouseholds
+        : true;
+
+    const plan = generateCapacityAwareRoutes(state, {
+      preferredVehicleId,
+      includeScheduledHouseholds,
+    });
+
+    if (plan.proposedRoutes.length === 0) {
+      state.lastAiSummary = {
+        generatedAt: new Date().toISOString(),
+        provider: 'Deterministik',
+        headline: 'Yangi reys talab qilinmadi',
+        summary: plan.warnings[0] ?? 'Barcha joriy majburiyatlar rejalashtirilgan.',
+        riskAlerts: plan.warnings,
+        efficiencyTip: 'Yangi aholi yoki biznes so‘rovlari kelganda qayta rejalashtiring.',
+        geminiError: null,
+      };
+      const saved = saveSession(state);
+      return res.json({ plan, ...buildPayload(saved) });
+    }
+
+    const geminiResult = await analyzeDispatchPlanWithGemini(state, plan);
+
+    if (geminiResult.ok) {
+      const noteMap = new Map(geminiResult.routeNotes.map((n) => [n.routeCode, n.rationale]));
+      for (const route of plan.proposedRoutes) {
+        route.aiProvider = 'Gemini';
+        const customNote = noteMap.get(route.code);
+        if (customNote) {
+          route.aiRationale = customNote;
+        }
+        route.aiRiskAlerts = geminiResult.riskAlerts;
+      }
+      state.lastAiSummary = {
+        generatedAt: new Date().toISOString(),
+        provider: 'Gemini',
+        headline: geminiResult.headline,
+        summary: geminiResult.summary,
+        riskAlerts: [...new Set([...plan.warnings, ...geminiResult.riskAlerts])],
+        efficiencyTip: geminiResult.efficiencyTip,
+        geminiError: null,
+      };
+    } else {
+      for (const route of plan.proposedRoutes) {
+        route.aiRiskAlerts = plan.warnings;
+      }
+      state.lastAiSummary = {
+        generatedAt: new Date().toISOString(),
+        provider: 'Deterministik',
+        headline: 'Sig‘imga mos deterministik reja tayyorlandi',
+        summary: `${plan.proposedRoutes.length} ta reys sig‘im cheklovi (3 200 kg) va majburiy muddatlar asosida hisoblandi.`,
+        riskAlerts: plan.warnings,
+        efficiencyTip: 'Bir ko‘cha sig‘imdan oshganda poligonda yuk tushirishni reyslar orasida bajaring.',
+        geminiError: geminiResult.errorMessage,
+      };
+    }
+
+    state.routes = [...plan.proposedRoutes, ...state.routes];
+    const saved = saveSession(state);
+    res.json({ plan, geminiResult, ...buildPayload(saved) });
+  });
+
+  // Virtual AI Dispatcher Copilot (Function Calling + Deterministic Tools + Approval Gate)
+  app.post('/api/dispatcher/copilot', async (req, res) => {
+    const sid = getOrIssueSessionId(req, res);
+    const state = loadOrCreateSession(sid);
+    const prompt = typeof req.body?.prompt === 'string' ? req.body.prompt.trim() : '';
+    if (prompt.length < 2 || prompt.length > 600) {
+      return res.status(400).json({ error: 'So‘rov matni 2 dan 600 ta belgigacha bo‘lishi kerak.' });
+    }
+
+    const userMsg = {
+      id: `cpl-u-${Date.now()}`,
+      role: 'user' as const,
+      text: prompt,
+      createdAt: new Date().toISOString(),
+      provider: 'Deterministik' as const,
+    };
+
+    const assistantMsg = await runVirtualDispatcherCopilot(state, prompt);
+    state.copilotHistory = [...state.copilotHistory, userMsg, assistantMsg].slice(-20);
+
+    const saved = saveSession(state);
+    res.json({ message: assistantMsg, ...buildPayload(saved) });
+  });
+
+  app.post('/api/routes/:id/approve', (req, res) => {
+    const sid = getOrIssueSessionId(req, res);
+    const state = loadOrCreateSession(sid);
+    const route = state.routes.find((r) => r.id === req.params.id);
+    if (!route) return res.status(404).json({ error: 'Marshrut topilmadi.' });
+    if (route.status !== 'Taklif') {
+      return res.status(400).json({ error: 'Faqat taklif holatidagi marshrutni tasdiqlash mumkin.' });
+    }
+
+    const vehicle = state.vehicles.find((v) => v.id === route.vehicleId);
+    if (!vehicle) return res.status(400).json({ error: 'Biriktirilgan texnika topilmadi.' });
+    if (vehicle.status === 'Buzilgan' || vehicle.status === 'Tamirda') {
+      return res.status(400).json({ error: `${vehicle.plateNumber} nosoz holatda. Boshqa texnika tanlang.` });
+    }
+    if (route.totalEstimatedKg > vehicle.capacityKg) {
+      return res.status(400).json({
+        error: `Marshrut yuklamasi (${route.totalEstimatedKg} kg) mashina sig‘imidan (${vehicle.capacityKg} kg) katta!`,
+      });
+    }
+
+    route.status = 'Tasdiqlangan';
+    route.approvedAt = new Date().toISOString();
+    if (vehicle.status === 'Zaxira') {
+      vehicle.status = 'Faol';
+    }
+
+    // If this approved route is a breakdown recovery proposal, mark source route & urgentQueue resolved
+    if (route.recoveryForRouteId) {
+      const broken = state.routes.find((r) => r.id === route.recoveryForRouteId);
+      if (broken?.breakdownInfo && !broken.breakdownInfo.reassignedRouteId) {
+        broken.breakdownInfo.reassignedRouteId = route.id;
+      }
+      const coveredTargets = new Set(route.stops.map((s) => `${s.kind}:${s.targetId}`));
+      for (const u of state.urgentQueue) {
+        if (!u.resolvedRouteId && coveredTargets.has(`${u.kind}:${u.targetId}`)) {
+          u.resolvedRouteId = route.id;
+        }
+      }
+    }
+
+    for (const stop of route.stops) {
+      if (stop.requestId) {
+        const reqItem = state.requests.find((r) => r.id === stop.requestId);
+        if (reqItem && reqItem.status === 'Kutilmoqda') {
+          reqItem.status = 'Rejalashtirilgan';
+          reqItem.assignedRouteId = route.id;
+        }
+        pushNotification(state, {
+          targetRole: 'aholi',
+          householdId: stop.targetId,
+          title: route.recoveryForRouteId ? 'Zaxira mashina tasdiqlandi' : 'Marshrut tasdiqlandi',
+          message: `So‘rovingiz ${route.code} reysiga (${vehicle.plateNumber}) kiritildi. Tez orada haydovchi yetib boradi.`,
+          relatedId: route.id,
+        });
+      }
+    }
+
+    pushNotification(state, {
+      targetRole: 'haydovchi',
+      title: 'Yangi tasdiqlangan reys',
+      message: `${route.code}: ${route.title} (${route.totalEstimatedKg.toLocaleString('uz-UZ')} kg) — ${vehicle.plateNumber} uchun tasdiqlandi.`,
+      relatedId: route.id,
+    });
+
+    const saved = saveSession(state);
+    res.json(buildPayload(saved));
+  });
+
+  app.patch('/api/routes/:id', (req, res) => {
+    const sid = getOrIssueSessionId(req, res);
+    const state = loadOrCreateSession(sid);
+    const route = state.routes.find((r) => r.id === req.params.id);
+    if (!route) return res.status(404).json({ error: 'Marshrut topilmadi.' });
+    if (route.status !== 'Taklif' && route.status !== 'Tasdiqlangan') {
+      return res.status(400).json({ error: 'Faqat taklif yoki tasdiqlangan marshrutni tahrirlash mumkin.' });
+    }
+
+    const { vehicleId, driverId, title, removeStopId } = req.body ?? {};
+    if (typeof title === 'string' && title.trim()) {
+      route.title = title.trim().slice(0, 120);
+    }
+
+    if (typeof removeStopId === 'string') {
+      const removed = route.stops.find((s) => s.id === removeStopId);
+      if (removed) {
+        route.stops = route.stops.filter((s) => s.id !== removeStopId);
+        route.totalEstimatedKg = route.stops.reduce((sum, s) => sum + s.estimatedKg, 0);
+        // Preserve original deadline on removed request
+        if (removed.requestId) {
+          const reqItem = state.requests.find((r) => r.id === removed.requestId);
+          if (reqItem) {
+            reqItem.status = 'Kutilmoqda';
+            reqItem.assignedRouteId = null;
+          }
+        }
+      }
+    }
+
+    if (typeof vehicleId === 'string') {
+      const veh = state.vehicles.find((v) => v.id === vehicleId);
+      if (!veh) return res.status(400).json({ error: 'Tanlangan mashina topilmadi.' });
+      if (veh.status === 'Buzilgan' || veh.status === 'Tamirda') {
+        return res.status(400).json({ error: 'Nosoz mashinani marshrutga biriktirib bo‘lmaydi.' });
+      }
+      if (route.totalEstimatedKg > veh.capacityKg) {
+        return res.status(400).json({
+          error: `Tanlangan mashina sig‘imi (${veh.capacityKg} kg) marshrut yuklamasidan (${route.totalEstimatedKg} kg) kichik.`,
+        });
+      }
+      route.vehicleId = veh.id;
+      route.estimatedFuelL = Number(
+        ((route.estimatedDistanceKm * veh.fuelConsumptionPer100Km) / 100).toFixed(2)
+      );
+      if (!driverId && veh.driverId) {
+        route.driverId = veh.driverId;
+      }
+    }
+
+    if (typeof driverId === 'string') {
+      const drv = state.drivers.find((d) => d.id === driverId);
+      if (!drv) return res.status(400).json({ error: 'Haydovchi topilmadi.' });
+      route.driverId = drv.id;
+    }
+
+    const saved = saveSession(state);
+    res.json(buildPayload(saved));
+  });
+
+  app.post('/api/routes/:id/reject', (req, res) => {
+    const sid = getOrIssueSessionId(req, res);
+    const state = loadOrCreateSession(sid);
+    const route = state.routes.find((r) => r.id === req.params.id);
+    if (!route) return res.status(404).json({ error: 'Marshrut topilmadi.' });
+
+    route.status = 'RadEtilgan';
+    for (const stop of route.stops) {
+      if (stop.requestId) {
+        const reqItem = state.requests.find((r) => r.id === stop.requestId);
+        if (reqItem && reqItem.status === 'Rejalashtirilgan') {
+          reqItem.status = 'Kutilmoqda';
+          reqItem.assignedRouteId = null;
+        }
+      }
+    }
+
+    const saved = saveSession(state);
+    res.json(buildPayload(saved));
+  });
+
+  // 4. Driver (Haydovchi) endpoints
+  app.post('/api/driver/routes/:id/start', (req, res) => {
+    const sid = getOrIssueSessionId(req, res);
+    const state = loadOrCreateSession(sid);
+    const route = state.routes.find((r) => r.id === req.params.id);
+    if (!route) return res.status(404).json({ error: 'Reys topilmadi.' });
+    if (route.status !== 'Tasdiqlangan') {
+      return res.status(400).json({ error: 'Faqat tasdiqlangan reysni boshlash mumkin.' });
+    }
+
+    const vehicle = state.vehicles.find((v) => v.id === route.vehicleId);
+    if (!vehicle) return res.status(400).json({ error: 'Texnika topilmadi.' });
+    if (vehicle.status === 'Buzilgan' || vehicle.status === 'Tamirda') {
+      return res.status(400).json({ error: 'Mashina nosoz holatda. Reysni boshlab bo‘lmaydi.' });
+    }
+    if (vehicle.isFull || vehicle.currentLoadKg + route.totalEstimatedKg > vehicle.capacityKg) {
+      return res.status(400).json({
+        error: `Mashinada ${vehicle.currentLoadKg} kg yuk qolgan. Keyingi reysni boshlashdan oldin "Yuk tushirildi" amalini bajaring.`,
+      });
+    }
+
+    route.status = 'Jarayonda';
+    route.startedAt = new Date().toISOString();
+    const driver = state.drivers.find((d) => d.id === route.driverId);
+    if (driver) driver.availability = 'Reysdagi';
+
+    const saved = saveSession(state);
+    res.json(buildPayload(saved));
+  });
+
+  app.post('/api/driver/routes/:id/stops/:stopId/collect', (req, res) => {
+    const sid = getOrIssueSessionId(req, res);
+    const state = loadOrCreateSession(sid);
+    const route = state.routes.find((r) => r.id === req.params.id);
+    if (!route) return res.status(404).json({ error: 'Reys topilmadi.' });
+    if (route.status !== 'Jarayonda') {
+      return res.status(400).json({ error: 'Avval "Reysni boshlash" tugmasini bosing.' });
+    }
+
+    const stop = route.stops.find((s) => s.id === req.params.stopId);
+    if (!stop) return res.status(404).json({ error: 'Nuqta topilmadi.' });
+    if (stop.status !== 'Kutilmoqda') {
+      return res.status(400).json({ error: 'Ushbu nuqta allaqachon qayta ishlangan.' });
+    }
+
+    const vehicle = state.vehicles.find((v) => v.id === route.vehicleId);
+    if (!vehicle) return res.status(400).json({ error: 'Texnika topilmadi.' });
+
+    const actualKgRaw = req.body?.actualKg !== undefined ? Number(req.body.actualKg) : stop.estimatedKg;
+    if (!Number.isFinite(actualKgRaw) || actualKgRaw <= 0) {
+      return res.status(400).json({ error: 'Haqiqiy vazn musbat son bo‘lishi kerak.' });
+    }
+    const actualKg = Math.round(actualKgRaw);
+
+    const loadCheck = canLoadStopOnVehicle(vehicle, actualKg);
+    if (!loadCheck.allowed) {
+      return res.status(409).json({
+        error: `Ortiqcha yuklash taqiqlangan! Bo‘sh sig‘im: ${loadCheck.remainingCapacityKg} kg, joriy nuqta: ${actualKg} kg. Avval "Mashina to‘ldi" va "Yuk tushirildi" amalini bajaring.`,
+      });
+    }
+
+    const nowIso = new Date().toISOString();
+    stop.status = 'Olindi';
+    stop.actualKg = actualKg;
+    stop.completedAt = nowIso;
+
+    vehicle.currentLoadKg += actualKg;
+    if (vehicle.currentLoadKg >= vehicle.capacityKg * 0.98) {
+      vehicle.isFull = true;
+    }
+
+    route.totalActualKg = route.stops
+      .filter((s) => s.status === 'Olindi')
+      .reduce((sum, s) => sum + (s.actualKg ?? s.estimatedKg), 0);
+
+    if (stop.kind === 'xonadon') {
+      const hh = state.households.find((h) => h.id === stop.targetId);
+      if (hh) {
+        hh.lastCollectedAt = nowIso;
+        hh.requiresPickup = false;
+      }
+      if (stop.requestId) {
+        const reqItem = state.requests.find((r) => r.id === stop.requestId);
+        if (reqItem) {
+          reqItem.status = 'YigibOlingan';
+          reqItem.actualCollectedKg = actualKg;
+          reqItem.collectedAt = nowIso;
+        }
+      } else {
+        // Also ensure household can confirm collection even if it came from schedule
+        const existingReq = state.requests.find(
+          (r) => r.householdId === stop.targetId && (r.status === 'Rejalashtirilgan' || r.status === 'Kutilmoqda')
+        );
+        if (existingReq) {
+          existingReq.status = 'YigibOlingan';
+          existingReq.actualCollectedKg = actualKg;
+          existingReq.collectedAt = nowIso;
+        }
+      }
+      pushNotification(state, {
+        targetRole: 'aholi',
+        householdId: stop.targetId,
+        title: 'Chiqindi olib ketildi',
+        message: `${vehicle.plateNumber} mashinasi ${actualKg} kg chiqindini olib ketdi. Iltimos, shaxsiy kabinetingizda yig‘imni tasdiqlang.`,
+        relatedId: stop.requestId ?? route.id,
+      });
+    } else if (stop.kind === 'biznes') {
+      const contract = state.contracts.find((c) => c.id === stop.targetId);
+      if (contract) {
+        contract.lastCollectedAt = nowIso;
+        contract.requiresPickup = false;
+        const nextDays =
+          contract.serviceFrequency === 'HarKuni'
+            ? 1
+            : contract.serviceFrequency === 'Haftada3Marta'
+              ? 2
+              : 3;
+        contract.nextMandatoryDeadline = new Date(
+          Date.now() + nextDays * 24 * 3600 * 1000
+        ).toISOString();
+      }
+    }
+
+    const saved = saveSession(state);
+    res.json(buildPayload(saved));
+  });
+
+  app.post('/api/driver/routes/:id/stops/:stopId/no-waste', (req, res) => {
+    const sid = getOrIssueSessionId(req, res);
+    const state = loadOrCreateSession(sid);
+    const route = state.routes.find((r) => r.id === req.params.id);
+    if (!route) return res.status(404).json({ error: 'Reys topilmadi.' });
+    if (route.status !== 'Jarayonda') {
+      return res.status(400).json({ error: 'Avval reysni boshlang.' });
+    }
+    const stop = route.stops.find((s) => s.id === req.params.stopId);
+    if (!stop) return res.status(404).json({ error: 'Nuqta topilmadi.' });
+
+    const nowIso = new Date().toISOString();
+    stop.status = 'ChiqindiYoq';
+    stop.actualKg = 0;
+    stop.completedAt = nowIso;
+    stop.notes = typeof req.body?.reason === 'string' && req.body.reason.trim()
+      ? req.body.reason.trim().slice(0, 180)
+      : 'Manzilda chiqindi chiqarilmagan';
+
+    if (stop.kind === 'xonadon') {
+      const hh = state.households.find((h) => h.id === stop.targetId);
+      if (hh) hh.requiresPickup = false;
+      if (stop.requestId) {
+        const reqItem = state.requests.find((r) => r.id === stop.requestId);
+        if (reqItem) reqItem.status = 'BekorQilingan';
+      }
+      pushNotification(state, {
+        targetRole: 'aholi',
+        householdId: stop.targetId,
+        title: 'Manzilda chiqindi topilmadi',
+        message: `Haydovchi ${route.code} reysi bo‘yicha kelganida chiqindi chiqarilmaganligi qayd etildi.`,
+        relatedId: route.id,
+      });
+    }
+
+    const saved = saveSession(state);
+    res.json(buildPayload(saved));
+  });
+
+  app.post('/api/driver/vehicles/:id/full', (req, res) => {
+    const sid = getOrIssueSessionId(req, res);
+    const state = loadOrCreateSession(sid);
+    const vehicle = state.vehicles.find((v) => v.id === req.params.id);
+    if (!vehicle) return res.status(404).json({ error: 'Texnika topilmadi.' });
+
+    vehicle.isFull = true;
+    pushNotification(state, {
+      targetRole: 'dispetcher',
+      title: 'Mashina to‘ldi',
+      message: `${vehicle.plateNumber} (${vehicle.currentLoadKg.toLocaleString('uz-UZ')} / ${vehicle.capacityKg.toLocaleString('uz-UZ')} kg) to‘lganligi qayd etildi. Poligonda yuk tushirish kutilmoqda.`,
+      relatedId: vehicle.id,
+    });
+
+    const saved = saveSession(state);
+    res.json(buildPayload(saved));
+  });
+
+  app.post('/api/driver/vehicles/:id/unload', (req, res) => {
+    const sid = getOrIssueSessionId(req, res);
+    const state = loadOrCreateSession(sid);
+    const vehicle = state.vehicles.find((v) => v.id === req.params.id);
+    if (!vehicle) return res.status(404).json({ error: 'Texnika topilmadi.' });
+
+    const unloadedKg =
+      req.body?.unloadedKg !== undefined && Number(req.body.unloadedKg) > 0
+        ? Math.round(Number(req.body.unloadedKg))
+        : vehicle.currentLoadKg;
+
+    const facilityName =
+      typeof req.body?.facilityName === 'string' && req.body.facilityName.trim()
+        ? req.body.facilityName.trim().slice(0, 120)
+        : 'Toshkent Maxsustrans markaziy poligoni';
+
+    const unloadEvent = {
+      id: `unl-${Date.now()}`,
+      timestamp: new Date().toISOString(),
+      unloadedKg,
+      facilityName,
+      recordedByDriverId: vehicle.driverId ?? 'drv-unknown',
+      measurementType: 'HAQIQIY' as const,
+    };
+
+    const activeRoute = state.routes.find(
+      (r) => r.vehicleId === vehicle.id && (r.status === 'Jarayonda' || r.status === 'Tasdiqlangan')
+    );
+    if (activeRoute) {
+      activeRoute.unloadEvents.push(unloadEvent);
+    }
+
+    vehicle.totalUnloadedKg += unloadedKg;
+    vehicle.currentLoadKg = 0;
+    vehicle.isFull = false;
+
+    pushNotification(state, {
+      targetRole: 'dispetcher',
+      title: 'Yuk tushirildi',
+      message: `${vehicle.plateNumber} — ${unloadedKg.toLocaleString('uz-UZ')} kg chiqindini "${facilityName}" punktiga tushirdi. Keyingi reysga tayyor.`,
+      relatedId: vehicle.id,
+    });
+
+    const saved = saveSession(state);
+    res.json(buildPayload(saved));
+  });
+
+  app.post('/api/driver/routes/:id/breakdown', (req, res) => {
+    const sid = getOrIssueSessionId(req, res);
+    const state = loadOrCreateSession(sid);
+    const route = state.routes.find((r) => r.id === req.params.id);
+    if (!route) return res.status(404).json({ error: 'Reys topilmadi.' });
+
+    const vehicle = state.vehicles.find((v) => v.id === route.vehicleId);
+    if (!vehicle) return res.status(400).json({ error: 'Texnika topilmadi.' });
+
+    const reason =
+      typeof req.body?.reason === 'string' && req.body.reason.trim()
+        ? req.body.reason.trim().slice(0, 200)
+        : 'Gidravlik press yoki dvigatel texnik nosozligi';
+
+    vehicle.status = 'Buzilgan';
+    const driver = state.drivers.find((d) => d.id === route.driverId);
+    if (driver) driver.availability = 'Bosh';
+
+    const completedStops = route.stops.filter((s) => s.status === 'Olindi' || s.status === 'ChiqindiYoq');
+    const remainingStops = route.stops.filter((s) => s.status === 'Kutilmoqda');
+    const remainingWeightKg = remainingStops.reduce((sum, s) => sum + s.estimatedKg, 0);
+
+    // Preserve unfinished obligations with their ORIGINAL mandatoryDeadline
+    for (const rem of remainingStops) {
+      rem.status = 'Bajarilmadi';
+      rem.notes = `Texnik nosozlik sababli saqlangan (${route.code})`;
+      if (rem.kind === 'xonadon') {
+        const hh = state.households.find((h) => h.id === rem.targetId);
+        if (hh) {
+          hh.requiresPickup = true;
+          hh.mandatoryDeadline = rem.mandatoryDeadline;
+        }
+        if (rem.requestId) {
+          const reqItem = state.requests.find((r) => r.id === rem.requestId);
+          if (reqItem) {
+            reqItem.status = 'Kutilmoqda';
+            reqItem.assignedRouteId = null;
+            reqItem.preservedFromRouteId = route.id;
+            reqItem.mandatoryDeadline = rem.mandatoryDeadline;
+          }
+        } else {
+          // Ensure preserved request record exists so original deadline stays first priority
+          state.requests.unshift({
+            id: `req-pres-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+            householdId: rem.targetId,
+            mahallaId: rem.mahallaId,
+            streetId: rem.streetId,
+            estimatedKg: rem.estimatedKg,
+            quantityLabel: `${rem.estimatedKg} kg (saqlangan)`,
+            notes: `${route.code} reysidagi texnik nosozlikdan saqlangan majburiyat`,
+            status: 'Kutilmoqda',
+            mandatoryDeadline: rem.mandatoryDeadline,
+            createdAt: new Date().toISOString(),
+            preservedFromRouteId: route.id,
+            source: 'HAQIQIY',
+          });
+        }
+      } else if (rem.kind === 'biznes') {
+        const contract = state.contracts.find((c) => c.id === rem.targetId);
+        if (contract) {
+          contract.requiresPickup = true;
+          contract.nextMandatoryDeadline = rem.mandatoryDeadline;
+        }
+      }
+    }
+
+    const recoveryPlan = buildBreakdownRecoveryProposals(state, route);
+    let notifiedHouseholdsCount = 0;
+
+    // Notify affected households (up to 15 explicit notices to keep notification list responsive)
+    for (const rem of remainingStops) {
+      if (rem.kind === 'xonadon') {
+        notifiedHouseholdsCount += 1;
+        if (notifiedHouseholdsCount <= 15) {
+          pushNotification(state, {
+            targetRole: 'aholi',
+            householdId: rem.targetId,
+            title: 'Xizmat jadvali yangilandi (texnik nosozlik)',
+            message: `${vehicle.plateNumber} mashinasidagi texnik nosozlik sababli ${route.code} reysi zaxira texnikaga o‘tkazilmoqda. Asl majburiy muddatingiz saqlanib qoldi.`,
+            relatedId: route.id,
+          });
+        }
+      }
+    }
+
+    // Add multi-trip proposed recovery routes (requiring dispatcher approval!) OR place in urgent queue
+    if (recoveryPlan.proposedRecoveryRoutes.length > 0) {
+      state.routes = [...recoveryPlan.proposedRecoveryRoutes, ...state.routes];
+    }
+    if (recoveryPlan.urgentQueueItems.length > 0) {
+      state.urgentQueue = [...recoveryPlan.urgentQueueItems, ...state.urgentQueue];
+    }
+
+    route.status = 'Buzilgan';
+    route.breakdownInfo = {
+      reportedAt: new Date().toISOString(),
+      reason,
+      preservedStopCount: completedStops.length,
+      remainingStopCount: remainingStops.length,
+      remainingWeightKg,
+      recommendedVehicleIds: recoveryPlan.recommendations.map((r) => r.vehicle.id),
+      proposedRecoveryRouteIds: recoveryPlan.proposedRecoveryRoutes.map((r) => r.id),
+      affectedHouseholdsNotifiedCount: notifiedHouseholdsCount,
+      placedInUrgentQueueCount: recoveryPlan.urgentQueueItems.length,
+    };
+
+    pushNotification(state, {
+      targetRole: 'dispetcher',
+      title: `Texnika buzildi: ${vehicle.plateNumber}`,
+      message: `${completedStops.length} ta bajarilgan nuqta saqlandi, ${notifiedHouseholdsCount} ta xonadon ogohlantirildi. ${recoveryPlan.summaryMessage}`,
+      relatedId: route.id,
+    });
+
+    const saved = saveSession(state);
+    res.json({
+      recommendations: recoveryPlan.recommendations,
+      recoveryPlan,
+      ...buildPayload(saved),
+    });
+  });
+
+  app.post('/api/driver/routes/:id/reassign', (req, res) => {
+    const sid = getOrIssueSessionId(req, res);
+    const state = loadOrCreateSession(sid);
+    const brokenRoute = state.routes.find((r) => r.id === req.params.id);
+    if (!brokenRoute || !brokenRoute.breakdownInfo) {
+      return res.status(404).json({ error: 'Buzilgan reys topilmadi.' });
+    }
+    if (brokenRoute.breakdownInfo.reassignedRouteId) {
+      return res.status(400).json({ error: 'Ushbu reys qolgan nuqtalari allaqachon zaxira mashinaga o‘tkazilgan.' });
+    }
+
+    const targetVehicleId = req.body?.vehicleId as string;
+    const altVehicle = state.vehicles.find((v) => v.id === targetVehicleId);
+    if (!altVehicle || altVehicle.status === 'Buzilgan' || altVehicle.status === 'Tamirda') {
+      return res.status(400).json({ error: 'Tanlangan zaxira mashina ishchi holatda emas.' });
+    }
+
+    // Remove any older unapproved recovery proposals for this broken route before generating fresh ones
+    state.routes = state.routes.filter(
+      (r) => !(r.status === 'Taklif' && r.recoveryForRouteId === brokenRoute.id)
+    );
+
+    const recovery = buildBreakdownRecoveryProposals(state, brokenRoute, altVehicle.id);
+    if (recovery.proposedRecoveryRoutes.length === 0) {
+      return res.status(400).json({
+        error: 'Zaxira mashinada bo‘sh sig‘im yetarli emas yoki qayta biriktirish uchun nuqta qolmagan.',
+      });
+    }
+
+    const requireApproval = req.body?.requireApproval === true;
+    const nowIso = new Date().toISOString();
+
+    for (const recRoute of recovery.proposedRecoveryRoutes) {
+      if (!requireApproval) {
+        recRoute.status = 'Tasdiqlangan';
+        recRoute.approvedAt = nowIso;
+      }
+      state.routes.unshift(recRoute);
+    }
+
+    if (!requireApproval) {
+      altVehicle.status = 'Faol';
+      brokenRoute.breakdownInfo.reassignedRouteId = recovery.proposedRecoveryRoutes[0].id;
+      for (const u of state.urgentQueue) {
+        if (u.sourceRouteId === brokenRoute.id && !u.resolvedRouteId) {
+          u.resolvedRouteId = recovery.proposedRecoveryRoutes[0].id;
+        }
+      }
+      pushNotification(state, {
+        targetRole: 'haydovchi',
+        title: 'Zaxira reys tayinlandi',
+        message: `${altVehicle.plateNumber} uchun ${recovery.proposedRecoveryRoutes.length} ta tiklash reysi tasdiqlandi.`,
+        relatedId: recovery.proposedRecoveryRoutes[0].id,
+      });
+    } else {
+      brokenRoute.breakdownInfo.proposedRecoveryRouteIds = recovery.proposedRecoveryRoutes.map(
+        (r) => r.id
+      );
+    }
+
+    const saved = saveSession(state);
+    res.json({ recovery, ...buildPayload(saved) });
+  });
+
+  app.post('/api/driver/routes/:id/complete', (req, res) => {
+    const sid = getOrIssueSessionId(req, res);
+    const state = loadOrCreateSession(sid);
+    const route = state.routes.find((r) => r.id === req.params.id);
+    if (!route) return res.status(404).json({ error: 'Reys topilmadi.' });
+    if (route.status !== 'Jarayonda') {
+      return res.status(400).json({ error: 'Faqat jarayondagi reysni yakunlash mumkin.' });
+    }
+
+    const vehicle = state.vehicles.find((v) => v.id === route.vehicleId);
+    if (
+      route.requiresUnloadBeforeNextTrip &&
+      vehicle &&
+      vehicle.currentLoadKg > 0 &&
+      route.unloadEvents.length === 0
+    ) {
+      return res.status(400).json({
+        error: `Reysni yakunlashdan oldin ${vehicle.currentLoadKg} kg yukni poligonga tushirib, "Yuk tushirildi" tugmasini bosing.`,
+      });
+    }
+
+    // Preserve any still-pending stops with their original deadlines!
+    const unfinished = route.stops.filter((s) => s.status === 'Kutilmoqda');
+    for (const u of unfinished) {
+      u.status = 'Bajarilmadi';
+      u.notes = 'Reys yakunlanganda tugallanmagan — asl muddat saqlandi';
+      if (u.kind === 'xonadon') {
+        const hh = state.households.find((h) => h.id === u.targetId);
+        if (hh) {
+          hh.requiresPickup = true;
+          hh.mandatoryDeadline = u.mandatoryDeadline;
+        }
+        if (u.requestId) {
+          const reqItem = state.requests.find((r) => r.id === u.requestId);
+          if (reqItem && reqItem.status !== 'YigibOlingan' && reqItem.status !== 'Tasdiqlangan') {
+            reqItem.status = 'Kutilmoqda';
+            reqItem.assignedRouteId = null;
+            reqItem.preservedFromRouteId = route.id;
+            reqItem.mandatoryDeadline = u.mandatoryDeadline;
+          }
+        }
+      }
+    }
+
+    route.status = 'Yakunlangan';
+    route.completedAt = new Date().toISOString();
+    route.totalActualKg = route.stops
+      .filter((s) => s.status === 'Olindi')
+      .reduce((sum, s) => sum + (s.actualKg ?? s.estimatedKg), 0);
+
+    const driver = state.drivers.find((d) => d.id === route.driverId);
+    if (driver) driver.availability = 'Bosh';
+
+    pushNotification(state, {
+      targetRole: 'admin',
+      title: 'Reys yakunlandi',
+      message: `${route.code} yakunlandi: ${route.totalActualKg.toLocaleString('uz-UZ')} kg haqiqiy chiqindi yig‘ildi. Tahlil hisobotlari yangilandi.`,
+      relatedId: route.id,
+    });
+
+    const saved = saveSession(state);
+    res.json(buildPayload(saved));
+  });
+
+  // 5. Fleet management endpoint
+  app.patch('/api/fleet/vehicles/:id', (req, res) => {
+    const sid = getOrIssueSessionId(req, res);
+    const state = loadOrCreateSession(sid);
+    const vehicle = state.vehicles.find((v) => v.id === req.params.id);
+    if (!vehicle) return res.status(404).json({ error: 'Texnika topilmadi.' });
+
+    const { capacityKg, currentLoadKg, fuelConsumptionPer100Km, status, assignedMahallaIds, driverId } =
+      req.body ?? {};
+
+    if (capacityKg !== undefined) {
+      const cap = Number(capacityKg);
+      if (!Number.isFinite(cap) || cap < 500 || cap > 25000) {
+        return res.status(400).json({ error: 'Sig‘im 500 kg dan 25 000 kg gacha bo‘lishi kerak.' });
+      }
+      vehicle.capacityKg = Math.round(cap);
+    }
+    if (currentLoadKg !== undefined) {
+      const load = Number(currentLoadKg);
+      if (!Number.isFinite(load) || load < 0 || load > vehicle.capacityKg) {
+        return res.status(400).json({ error: 'Joriy yuklama 0 dan mashina sig‘imigacha bo‘lishi kerak.' });
+      }
+      vehicle.currentLoadKg = Math.round(load);
+      vehicle.isFull = vehicle.currentLoadKg >= vehicle.capacityKg;
+    }
+    if (fuelConsumptionPer100Km !== undefined) {
+      const fuel = Number(fuelConsumptionPer100Km);
+      if (!Number.isFinite(fuel) || fuel < 5 || fuel > 80) {
+        return res.status(400).json({ error: 'Yoqilg‘i sarfi 5 dan 80 L/100km gacha bo‘lishi kerak.' });
+      }
+      vehicle.fuelConsumptionPer100Km = Number(fuel.toFixed(1));
+    }
+    if (status && ['Faol', 'Zaxira', 'Buzilgan', 'Tamirda'].includes(status)) {
+      vehicle.status = status as VehicleStatus;
+    }
+    if (Array.isArray(assignedMahallaIds)) {
+      const validIds = assignedMahallaIds.filter((id) =>
+        state.mahallas.some((m) => m.id === id)
+      );
+      vehicle.assignedMahallaIds = validIds;
+    }
+    if (driverId !== undefined) {
+      vehicle.driverId = driverId ? String(driverId) : null;
+    }
+
+    const saved = saveSession(state);
+    res.json(buildPayload(saved));
+  });
+
+  // 6. Business (Biznes — YATT & MChJ) endpoints
+  app.post('/api/businesses', (req, res) => {
+    const sid = getOrIssueSessionId(req, res);
+    const state = loadOrCreateSession(sid);
+    const { legalType, name, stir, contactName, phone, mahallaId, streetId, address } = req.body ?? {};
+
+    if (legalType !== 'YATT' && legalType !== 'MChJ') {
+      return res.status(400).json({ error: 'Tashkiliy shakl YATT yoki MChJ bo‘lishi kerak.' });
+    }
+    if (typeof name !== 'string' || name.trim().length < 2) {
+      return res.status(400).json({ error: 'Korxona yoki YATT nomini kiriting.' });
+    }
+    if (typeof stir !== 'string' || !/^\d{9}$/.test(stir.trim())) {
+      return res.status(400).json({ error: 'STIR raqami aniq 9 ta raqamdan iborat bo‘lishi kerak.' });
+    }
+    const street = state.streets.find((s) => s.id === streetId);
+    const mahalla = state.mahallas.find((m) => m.id === (mahallaId || street?.mahallaId));
+    if (!mahalla || !street) {
+      return res.status(400).json({ error: 'Mahalla va ko‘chani tanlang.' });
+    }
+
+    const business = {
+      id: `biz-${Date.now()}`,
+      legalType: legalType as BusinessLegalType,
+      name: name.trim().slice(0, 100),
+      stir: stir.trim(),
+      contactName: typeof contactName === 'string' && contactName.trim() ? contactName.trim().slice(0, 80) : 'Mas’ul vakil',
+      phone: typeof phone === 'string' && phone.trim() ? phone.trim().slice(0, 30) : '+998 90 000 00 00',
+      mahallaId: mahalla.id,
+      streetId: street.id,
+      address:
+        typeof address === 'string' && address.trim()
+          ? address.trim().slice(0, 160)
+          : `${mahalla.name}, ${street.name}`,
+      createdAt: new Date().toISOString(),
+      source: 'HAQIQIY' as const,
+    };
+
+    state.businesses.unshift(business);
+    pushNotification(state, {
+      targetRole: 'admin',
+      title: 'Yangi biznes ro‘yxatdan o‘tdi',
+      message: `${business.name} (${business.legalType}, STIR: ${business.stir}) tizimga qo‘shildi.`,
+      relatedId: business.id,
+    });
+
+    const saved = saveSession(state);
+    res.status(201).json({ business, ...buildPayload(saved) });
+  });
+
+  app.post('/api/contracts', (req, res) => {
+    const sid = getOrIssueSessionId(req, res);
+    const state = loadOrCreateSession(sid);
+    const { businessId, serviceFrequency, estimatedPickupKg } = req.body ?? {};
+
+    const biz = state.businesses.find((b) => b.id === businessId);
+    if (!biz) return res.status(400).json({ error: 'Biznes subyekti topilmadi.' });
+    if (!['HarKuni', 'Haftada3Marta', 'Haftada2Marta'].includes(serviceFrequency)) {
+      return res.status(400).json({ error: 'Xizmat davriyligini tanlang.' });
+    }
+    const kg = Number(estimatedPickupKg);
+    if (!Number.isFinite(kg) || kg < 20 || kg > 2000) {
+      return res.status(400).json({ error: 'Bir martalik taxminiy vazn 20 dan 2 000 kg gacha bo‘lishi kerak.' });
+    }
+
+    const baseTariff = state.tariffs.find((t) =>
+      biz.legalType === 'YATT' ? t.code === 'BZ-YATT' : t.code === 'BZ-MCHJ'
+    )?.priceUzs ?? (biz.legalType === 'YATT' ? 850000 : 1650000);
+
+    const freqMult =
+      serviceFrequency === 'HarKuni' ? 1.3 : serviceFrequency === 'Haftada3Marta' ? 1 : 0.8;
+    const monthlyTariffUzs = Math.round((baseTariff * freqMult) / 10000) * 10000;
+
+    const now = new Date();
+    const contract = {
+      id: `cnt-${Date.now()}`,
+      businessId: biz.id,
+      serviceFrequency: serviceFrequency as ContractFrequency,
+      estimatedPickupKg: Math.round(kg),
+      monthlyTariffUzs,
+      status: 'Ariza' as const,
+      nextMandatoryDeadline: new Date(now.getTime() + 12 * 3600 * 1000).toISOString(),
+      requiresPickup: false,
+      createdAt: now.toISOString(),
+      source: 'HAQIQIY' as const,
+    };
+
+    state.contracts.unshift(contract);
+    pushNotification(state, {
+      targetRole: 'admin',
+      title: 'Yangi biznes shartnoma arizasi',
+      message: `${biz.name} (${biz.legalType}) — ${kg} kg, oylik ${monthlyTariffUzs.toLocaleString('uz-UZ')} so‘m shartnoma so‘radi.`,
+      relatedId: contract.id,
+    });
+
+    const saved = saveSession(state);
+    res.status(201).json({ contract, ...buildPayload(saved) });
+  });
+
+  app.patch('/api/contracts/:id/status', (req, res) => {
+    const sid = getOrIssueSessionId(req, res);
+    const state = loadOrCreateSession(sid);
+    const contract = state.contracts.find((c) => c.id === req.params.id);
+    if (!contract) return res.status(404).json({ error: 'Shartnoma topilmadi.' });
+
+    const { status } = req.body ?? {};
+    if (!['Ariza', 'Faol', 'Toxtatilgan', 'RadEtilgan'].includes(status)) {
+      return res.status(400).json({ error: 'Noto‘g‘ri shartnoma holati.' });
+    }
+
+    contract.status = status as ContractStatus;
+    const biz = state.businesses.find((b) => b.id === contract.businessId);
+    if (status === 'Faol') {
+      contract.activatedAt = new Date().toISOString();
+      contract.requiresPickup = true;
+      contract.nextMandatoryDeadline = new Date(Date.now() + 5 * 3600 * 1000).toISOString();
+      pushNotification(state, {
+        targetRole: 'dispetcher',
+        title: 'Faol biznes majburiyati yaratildi',
+        message: `${biz?.name ?? 'Biznes'} shartnomasi faollashtirildi (${contract.estimatedPickupKg} kg). AI rejalashtirish navbatiga qo‘shildi.`,
+        relatedId: contract.id,
+      });
+    } else {
+      contract.requiresPickup = false;
+    }
+
+    const saved = saveSession(state);
+    res.json(buildPayload(saved));
+  });
+
+  // 7. Special Waste (Maxsus chiqindi) endpoints
+  app.post('/api/special-orders', (req, res) => {
+    const sid = getOrIssueSessionId(req, res);
+    const state = loadOrCreateSession(sid);
+    const { requesterType, requesterId, requesterName, address, mahallaId, wasteType, description, estimatedKg } =
+      req.body ?? {};
+
+    if (wasteType !== 'Qurilish' && wasteType !== 'YirikGabarit') {
+      return res.status(400).json({ error: 'Chiqindi turini tanlang (Qurilish yoki Yirik gabaritli).' });
+    }
+    const kg = Number(estimatedKg);
+    if (!Number.isFinite(kg) || kg < 100 || kg > 12000) {
+      return res.status(400).json({ error: 'Maxsus chiqindi vazni 100 kg dan 12 000 kg gacha bo‘lishi kerak.' });
+    }
+    if (typeof description !== 'string' || description.trim().length < 5) {
+      return res.status(400).json({ error: 'Chiqindi tavsifini kamida 5 ta belgi bilan kiriting.' });
+    }
+
+    const order = {
+      id: `spc-${Date.now()}`,
+      requesterType: requesterType === 'Biznes' ? ('Biznes' as const) : ('Aholi' as const),
+      requesterId: String(requesterId || 'custom'),
+      requesterName: String(requesterName || 'Buyurtmachi').slice(0, 100),
+      address: String(address || 'Toshkent').slice(0, 180),
+      mahallaId: state.mahallas.some((m) => m.id === mahallaId) ? mahallaId : state.mahallas[0].id,
+      wasteType: wasteType as SpecialWasteType,
+      description: description.trim().slice(0, 350),
+      estimatedKg: Math.round(kg),
+      status: 'Yangi' as const,
+      createdAt: new Date().toISOString(),
+      source: 'HAQIQIY' as const,
+    };
+
+    state.specialOrders.unshift(order);
+    pushNotification(state, {
+      targetRole: 'dispetcher',
+      title: 'Yangi maxsus chiqindi buyurtmasi',
+      message: `${order.requesterName} (${order.wasteType === 'Qurilish' ? 'Qurilish chiqindisi' : 'Yirik gabaritli'}) — ${order.estimatedKg} kg. Narx taklifi tayyorlang.`,
+      relatedId: order.id,
+    });
+
+    const saved = saveSession(state);
+    res.status(201).json({ order, ...buildPayload(saved) });
+  });
+
+  app.post('/api/special-orders/:id/quote', (req, res) => {
+    const sid = getOrIssueSessionId(req, res);
+    const state = loadOrCreateSession(sid);
+    const order = state.specialOrders.find((o) => o.id === req.params.id);
+    if (!order) return res.status(404).json({ error: 'Maxsus buyurtma topilmadi.' });
+
+    const price = Number(req.body?.quotedPriceUzs);
+    if (!Number.isFinite(price) || price < 50000) {
+      return res.status(400).json({ error: 'Narx taklifi kamida 50 000 so‘m bo‘lishi kerak.' });
+    }
+
+    order.quotedPriceUzs = Math.round(price);
+    order.quoteNote =
+      typeof req.body?.quoteNote === 'string' && req.body.quoteNote.trim()
+        ? req.body.quoteNote.trim().slice(0, 200)
+        : 'Maxsus texnika, yuklash va poligonga olib borish narxi.';
+    order.status = 'NarxTaklifQilindi';
+
+    pushNotification(state, {
+      targetRole: order.requesterType === 'Biznes' ? 'biznes' : 'aholi',
+      householdId: order.requesterType === 'Aholi' ? order.requesterId : undefined,
+      businessId: order.requesterType === 'Biznes' ? order.requesterId : undefined,
+      title: 'Maxsus buyurtma narx taklifi tayyor',
+      message: `${order.wasteType === 'Qurilish' ? 'Qurilish' : 'Yirik gabaritli'} chiqindi (${order.estimatedKg} kg) uchun narx: ${order.quotedPriceUzs.toLocaleString('uz-UZ')} so‘m.`,
+      relatedId: order.id,
+    });
+
+    const saved = saveSession(state);
+    res.json(buildPayload(saved));
+  });
+
+  app.post('/api/special-orders/:id/accept', (req, res) => {
+    const sid = getOrIssueSessionId(req, res);
+    const state = loadOrCreateSession(sid);
+    const order = state.specialOrders.find((o) => o.id === req.params.id);
+    if (!order) return res.status(404).json({ error: 'Buyurtma topilmadi.' });
+    if (order.status !== 'NarxTaklifQilindi') {
+      return res.status(400).json({ error: 'Avval narx taklifi yuborilgan bo‘lishi kerak.' });
+    }
+
+    order.status = 'QabulQilindi';
+    pushNotification(state, {
+      targetRole: 'dispetcher',
+      title: 'Mijoz narx taklifini qabul qildi',
+      message: `${order.requesterName} ${order.quotedPriceUzs?.toLocaleString('uz-UZ')} so‘mlik maxsus buyurtmani tasdiqladi. Mos Maxsus texnika biriktiring.`,
+      relatedId: order.id,
+    });
+
+    const saved = saveSession(state);
+    res.json(buildPayload(saved));
+  });
+
+  app.post('/api/special-orders/:id/assign', (req, res) => {
+    const sid = getOrIssueSessionId(req, res);
+    const state = loadOrCreateSession(sid);
+    const order = state.specialOrders.find((o) => o.id === req.params.id);
+    if (!order) return res.status(404).json({ error: 'Buyurtma topilmadi.' });
+
+    const vehicle = state.vehicles.find((v) => v.id === req.body?.vehicleId);
+    if (!vehicle) return res.status(400).json({ error: 'Texnika topilmadi.' });
+    if (vehicle.type !== 'Maxsus') {
+      return res.status(400).json({
+        error: 'Qurilish va yirik gabaritli chiqindilar uchun faqat "Maxsus" turdagi texnika tayinlanishi shart.',
+      });
+    }
+    if (vehicle.status === 'Buzilgan' || vehicle.status === 'Tamirda') {
+      return res.status(400).json({ error: 'Tanlangan maxsus texnika nosoz holatda.' });
+    }
+    if (order.estimatedKg > vehicle.capacityKg) {
+      return res.status(400).json({ error: 'Buyurtma vazni maxsus texnika sig‘imidan katta.' });
+    }
+
+    order.assignedVehicleId = vehicle.id;
+    order.assignedDriverId = vehicle.driverId;
+    order.status = 'Tayinlandi';
+
+    pushNotification(state, {
+      targetRole: 'haydovchi',
+      title: 'Maxsus chiqindi topshirig‘i',
+      message: `${vehicle.plateNumber}: ${order.requesterName} (${order.address}) — ${order.estimatedKg} kg ${order.wasteType === 'Qurilish' ? 'qurilish' : 'yirik gabaritli'} chiqindi.`,
+      relatedId: order.id,
+    });
+
+    const saved = saveSession(state);
+    res.json(buildPayload(saved));
+  });
+
+  app.post('/api/special-orders/:id/complete', (req, res) => {
+    const sid = getOrIssueSessionId(req, res);
+    const state = loadOrCreateSession(sid);
+    const order = state.specialOrders.find((o) => o.id === req.params.id);
+    if (!order) return res.status(404).json({ error: 'Buyurtma topilmadi.' });
+
+    const actualKg =
+      req.body?.actualKg !== undefined && Number(req.body.actualKg) > 0
+        ? Math.round(Number(req.body.actualKg))
+        : order.estimatedKg;
+
+    order.actualKg = actualKg;
+    order.status = 'Yakunlandi';
+    order.completedAt = new Date().toISOString();
+
+    const veh = state.vehicles.find((v) => v.id === order.assignedVehicleId);
+    if (veh) {
+      veh.totalUnloadedKg += actualKg;
+    }
+
+    pushNotification(state, {
+      targetRole: order.requesterType === 'Biznes' ? 'biznes' : 'aholi',
+      householdId: order.requesterType === 'Aholi' ? order.requesterId : undefined,
+      businessId: order.requesterType === 'Biznes' ? order.requesterId : undefined,
+      title: 'Maxsus chiqindi olib ketildi',
+      message: `${order.wasteType === 'Qurilish' ? 'Qurilish' : 'Yirik gabaritli'} buyurtmangiz (${actualKg} kg) bajarildi. Iltimos, qabul qilinganini tasdiqlang.`,
+      relatedId: order.id,
+    });
+
+    const saved = saveSession(state);
+    res.json(buildPayload(saved));
+  });
+
+  app.post('/api/special-orders/:id/confirm', (req, res) => {
+    const sid = getOrIssueSessionId(req, res);
+    const state = loadOrCreateSession(sid);
+    const order = state.specialOrders.find((o) => o.id === req.params.id);
+    if (!order) return res.status(404).json({ error: 'Maxsus buyurtma topilmadi.' });
+    if (order.status !== 'Yakunlandi' && order.status !== 'Tasdiqlangan') {
+      return res.status(400).json({ error: 'Faqat bajarilgan maxsus buyurtmani tasdiqlash mumkin.' });
+    }
+
+    order.status = 'Tasdiqlangan';
+    order.confirmedByCustomerAt = new Date().toISOString();
+
+    pushNotification(state, {
+      targetRole: 'admin',
+      title: 'Maxsus buyurtma mijoz tomonidan tasdiqlandi',
+      message: `${order.requesterName} (${order.actualKg ?? order.estimatedKg} kg) maxsus chiqindi xizmatini tasdiqladi.`,
+      relatedId: order.id,
+    });
+
+    const saved = saveSession(state);
+    res.json(buildPayload(saved));
+  });
+
+  // Configurable Emissions & Cost Parameters
+  app.patch('/api/config/emissions', (req, res) => {
+    const sid = getOrIssueSessionId(req, res);
+    const state = loadOrCreateSession(sid);
+    const {
+      dieselKgCo2PerLiter,
+      dieselPriceUzsPerLiter,
+      driverCostPerHourUzs,
+      maintenanceCostPerKmUzs,
+      baselineKgPerResidentPerDay,
+    } = req.body ?? {};
+
+    if (dieselKgCo2PerLiter !== undefined) {
+      const v = Number(dieselKgCo2PerLiter);
+      if (!Number.isFinite(v) || v < 1.5 || v > 4.0) {
+        return res.status(400).json({ error: 'CO2 omili 1.5 dan 4.0 kg/L gacha bo‘lishi kerak.' });
+      }
+      state.emissionsConfig.dieselKgCo2PerLiter = Number(v.toFixed(2));
+    }
+    if (dieselPriceUzsPerLiter !== undefined) {
+      const v = Number(dieselPriceUzsPerLiter);
+      if (!Number.isFinite(v) || v < 5000 || v > 30000) {
+        return res.status(400).json({ error: 'Dizel narxi 5 000 dan 30 000 so‘m/L gacha bo‘lishi kerak.' });
+      }
+      state.emissionsConfig.dieselPriceUzsPerLiter = Math.round(v);
+    }
+    if (driverCostPerHourUzs !== undefined) {
+      const v = Number(driverCostPerHourUzs);
+      if (!Number.isFinite(v) || v < 15000 || v > 150000) {
+        return res.status(400).json({ error: 'Haydovchi soatlik xarajati noto‘g‘ri.' });
+      }
+      state.emissionsConfig.driverCostPerHourUzs = Math.round(v);
+    }
+    if (maintenanceCostPerKmUzs !== undefined) {
+      const v = Number(maintenanceCostPerKmUzs);
+      if (!Number.isFinite(v) || v < 500 || v > 10000) {
+        return res.status(400).json({ error: 'Texnik xizmat xarajati noto‘g‘ri.' });
+      }
+      state.emissionsConfig.maintenanceCostPerKmUzs = Math.round(v);
+    }
+    if (baselineKgPerResidentPerDay !== undefined) {
+      const v = Number(baselineKgPerResidentPerDay);
+      if (!Number.isFinite(v) || v < 0.3 || v > 2.5) {
+        return res.status(400).json({ error: 'Kunlik me’yor 0.3 dan 2.5 kg/kishi gacha bo‘lishi kerak.' });
+      }
+      state.emissionsConfig.baselineKgPerResidentPerDay = Number(v.toFixed(2));
+    }
+
+    const saved = saveSession(state);
+    res.json(buildPayload(saved));
+  });
+
+  // Government & Regional Monitoring (Authorized Regional Admin Gate)
+  app.get('/api/regional/overview', (req, res) => {
+    const authHeader = req.headers['x-olibket-regional-auth'];
+    if (authHeader !== 'authorized-regional-admin') {
+      return res.status(403).json({
+        error: 'Hududiy monitoring bo‘limi faqat vakolatli hududiy administratorlar uchun ruxsat etilgan.',
+      });
+    }
+    const sid = getOrIssueSessionId(req, res);
+    const state = loadOrCreateSession(sid);
+    res.json({
+      overview: computeRegionalOverview(state),
+    });
+  });
+
+  // 8. Administrator CRUD endpoints
+  app.post('/api/admin/mahallas', (req, res) => {
+    const sid = getOrIssueSessionId(req, res);
+    const state = loadOrCreateSession(sid);
+    const { name, district, scheduleDays } = req.body ?? {};
+    if (typeof name !== 'string' || name.trim().length < 2) {
+      return res.status(400).json({ error: 'Mahalla nomini kiriting.' });
+    }
+    const offset = state.mahallas.length * 0.015;
+    state.mahallas.push({
+      id: `mah-${Date.now()}`,
+      name: name.trim().slice(0, 80),
+      district: typeof district === 'string' && district.trim() ? district.trim().slice(0, 60) : 'Toshkent tumani',
+      city: 'Toshkent',
+      scheduleDays: typeof scheduleDays === 'string' && scheduleDays.trim() ? scheduleDays.trim().slice(0, 80) : 'Dushanba, Payshanba',
+      sanitationCompanyId: state.sanitationCompanies[0]?.id ?? 'cmp-chilonzor-maxsus',
+      centerLat: Number((41.31 + offset).toFixed(4)),
+      centerLng: Number((69.25 + offset).toFixed(4)),
+      coordinateSource: 'SINTETIK_DEMO',
+      source: 'HAQIQIY',
+    });
+    res.status(201).json(buildPayload(saveSession(state)));
+  });
+
+  app.post('/api/admin/streets', (req, res) => {
+    const sid = getOrIssueSessionId(req, res);
+    const state = loadOrCreateSession(sid);
+    const { mahallaId, name, distanceFromDepotKm } = req.body ?? {};
+    const mah = state.mahallas.find((m) => m.id === mahallaId);
+    if (!mah) {
+      return res.status(400).json({ error: 'Mahallani tanlang.' });
+    }
+    if (typeof name !== 'string' || name.trim().length < 2) {
+      return res.status(400).json({ error: 'Ko‘cha nomini kiriting.' });
+    }
+    const shift = (state.streets.length % 5) * 0.003;
+    state.streets.push({
+      id: `str-${Date.now()}`,
+      mahallaId,
+      name: name.trim().slice(0, 80),
+      distanceFromDepotKm: Number(distanceFromDepotKm) > 0 ? Number(distanceFromDepotKm) : 8.5,
+      collectionFrequencyPerWeek: 3,
+      coordinates: [
+        [Number((mah.centerLat - 0.003 + shift).toFixed(5)), Number((mah.centerLng - 0.006).toFixed(5))],
+        [Number((mah.centerLat + 0.002 + shift).toFixed(5)), Number((mah.centerLng + 0.006).toFixed(5))],
+      ],
+      coordinateSource: 'SINTETIK_DEMO',
+      source: 'HAQIQIY',
+    });
+    res.status(201).json(buildPayload(saveSession(state)));
+  });
+
+  app.post('/api/admin/households', (req, res) => {
+    const sid = getOrIssueSessionId(req, res);
+    const state = loadOrCreateSession(sid);
+    const { streetId, houseNumber, ownerName, phone, avgWasteKg, residentCount } = req.body ?? {};
+    const street = state.streets.find((s) => s.id === streetId);
+    if (!street) return res.status(400).json({ error: 'Ko‘chani tanlang.' });
+    if (typeof ownerName !== 'string' || ownerName.trim().length < 2) {
+      return res.status(400).json({ error: 'Xonadon egasi F.I.Sh. ni kiriting.' });
+    }
+    const num = Number(houseNumber) || state.households.filter((h) => h.streetId === street.id).length + 1;
+    const baseCoord = street.coordinates[0] ?? [41.3111, 69.2797];
+    state.households.unshift({
+      id: `hh-${Date.now()}`,
+      code: `HH-${String(num).padStart(3, '0')}`,
+      mahallaId: street.mahallaId,
+      streetId: street.id,
+      houseNumber: num,
+      ownerName: ownerName.trim().slice(0, 80),
+      phone: typeof phone === 'string' && phone.trim() ? phone.trim().slice(0, 25) : '+998 90 100 00 00',
+      residentCount: Number(residentCount) >= 1 && Number(residentCount) <= 20 ? Math.round(Number(residentCount)) : 4,
+      avgWasteKg: Number(avgWasteKg) >= 10 ? Math.round(Number(avgWasteKg)) : 45,
+      nextScheduledDate: new Date().toISOString().slice(0, 10),
+      mandatoryDeadline: new Date(Date.now() + 24 * 3600 * 1000).toISOString(),
+      lastCollectedAt: null,
+      lastConfirmedAt: null,
+      requiresPickup: true,
+      lat: baseCoord[0],
+      lng: baseCoord[1],
+      coordinateSource: 'SINTETIK_DEMO',
+      source: 'HAQIQIY',
+    });
+    res.status(201).json(buildPayload(saveSession(state)));
+  });
+
+  app.post('/api/admin/vehicles', (req, res) => {
+    const sid = getOrIssueSessionId(req, res);
+    const state = loadOrCreateSession(sid);
+    const { plateNumber, model, type, capacityKg, fuelConsumptionPer100Km, assignedMahallaIds } = req.body ?? {};
+    if (typeof plateNumber !== 'string' || plateNumber.trim().length < 4) {
+      return res.status(400).json({ error: 'Davlat raqamini kiriting.' });
+    }
+    const cap = Number(capacityKg);
+    if (!Number.isFinite(cap) || cap < 500) {
+      return res.status(400).json({ error: 'Yuk sig‘imi kamida 500 kg bo‘lishi kerak.' });
+    }
+    state.vehicles.push({
+      id: `veh-${Date.now()}`,
+      plateNumber: plateNumber.trim().toUpperCase().slice(0, 20),
+      model: typeof model === 'string' && model.trim() ? model.trim().slice(0, 80) : 'Isuzu NPR',
+      type: type === 'Maxsus' ? 'Maxsus' : 'Maishiy',
+      capacityKg: Math.round(cap),
+      currentLoadKg: 0,
+      fuelConsumptionPer100Km: Number(fuelConsumptionPer100Km) > 0 ? Number(fuelConsumptionPer100Km) : 19.0,
+      status: 'Faol',
+      assignedMahallaIds: Array.isArray(assignedMahallaIds) && assignedMahallaIds.length > 0
+        ? assignedMahallaIds
+        : state.mahallas.map((m) => m.id),
+      sanitationCompanyId: state.sanitationCompanies[0]?.id ?? 'cmp-chilonzor-maxsus',
+      driverId: null,
+      isFull: false,
+      totalUnloadedKg: 0,
+      source: 'HAQIQIY',
+    });
+    res.status(201).json(buildPayload(saveSession(state)));
+  });
+
+  app.post('/api/admin/drivers', (req, res) => {
+    const sid = getOrIssueSessionId(req, res);
+    const state = loadOrCreateSession(sid);
+    const { fullName, phone, licenseCategory, assignedVehicleId } = req.body ?? {};
+    if (typeof fullName !== 'string' || fullName.trim().length < 3) {
+      return res.status(400).json({ error: 'Haydovchi F.I.Sh. ni kiriting.' });
+    }
+    const newDriver = {
+      id: `drv-${Date.now()}`,
+      fullName: fullName.trim().slice(0, 80),
+      phone: typeof phone === 'string' && phone.trim() ? phone.trim().slice(0, 25) : '+998 90 123 45 67',
+      licenseCategory: typeof licenseCategory === 'string' && licenseCategory.trim() ? licenseCategory.trim().slice(0, 20) : 'C',
+      availability: 'Bosh' as const,
+      assignedVehicleId: assignedVehicleId ? String(assignedVehicleId) : null,
+      source: 'HAQIQIY' as const,
+    };
+    state.drivers.push(newDriver);
+    if (newDriver.assignedVehicleId) {
+      const veh = state.vehicles.find((v) => v.id === newDriver.assignedVehicleId);
+      if (veh) veh.driverId = newDriver.id;
+    }
+    res.status(201).json(buildPayload(saveSession(state)));
+  });
+
+  app.patch('/api/admin/tariffs/:id', (req, res) => {
+    const sid = getOrIssueSessionId(req, res);
+    const state = loadOrCreateSession(sid);
+    const tariff = state.tariffs.find((t) => t.id === req.params.id);
+    if (!tariff) return res.status(404).json({ error: 'Tarif topilmadi.' });
+    const price = Number(req.body?.priceUzs);
+    if (!Number.isFinite(price) || price < 1000) {
+      return res.status(400).json({ error: 'Tarif narxi kamida 1 000 so‘m bo‘lishi kerak.' });
+    }
+    tariff.priceUzs = Math.round(price);
+    if (typeof req.body?.active === 'boolean') tariff.active = req.body.active;
+    res.json(buildPayload(saveSession(state)));
+  });
+
+  app.patch('/api/admin/complaints/:id', (req, res) => {
+    const sid = getOrIssueSessionId(req, res);
+    const state = loadOrCreateSession(sid);
+    const cmp = state.complaints.find((c) => c.id === req.params.id);
+    if (!cmp) return res.status(404).json({ error: 'Shikoyat topilmadi.' });
+    if (['Ochiq', 'KoribChiqilmoqda', 'HalQilindi'].includes(req.body?.status)) {
+      cmp.status = req.body.status;
+    }
+    if (typeof req.body?.resolutionNote === 'string') {
+      cmp.resolutionNote = req.body.resolutionNote.trim().slice(0, 300);
+    }
+    res.json(buildPayload(saveSession(state)));
+  });
+
+  app.get('/health', (_req, res) => {
+    res.status(200).json({ ok: true });
+  });
+
+  // Vite dev middleware vs static production serving (also detect Cloud Run via K_SERVICE)
+  const isProd =
+    process.env.NODE_ENV === 'production' || Boolean(process.env.K_SERVICE);
+  if (!isProd) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distPath = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distPath));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distPath, 'index.html'));
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`OlibKet server listening on http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start OlibKet server:', err);
+  process.exit(1);
+});

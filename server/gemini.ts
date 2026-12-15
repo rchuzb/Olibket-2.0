@@ -1,0 +1,654 @@
+import {
+  GoogleGenAI,
+  Type,
+  ThinkingLevel,
+  type FunctionDeclaration,
+} from '@google/genai';
+import type {
+  AppState,
+  CopilotMessage,
+  CopilotProposalAction,
+  RoutePlan,
+} from '../src/shared/types.ts';
+import {
+  buildBreakdownRecoveryProposals,
+  buildPendingObligations,
+  generateCapacityAwareRoutes,
+  type PlannerOutput,
+} from '../src/shared/planner.ts';
+import { runRouteComparisonSimulation } from '../src/shared/simulator.ts';
+import { computeWasteForecasts } from '../src/shared/forecast.ts';
+import { computeEnvironmentalImpact } from '../src/shared/environment.ts';
+
+export interface GeminiPlanInsights {
+  ok: true;
+  headline: string;
+  summary: string;
+  efficiencyTip: string;
+  riskAlerts: string[];
+  routeNotes: Array<{ routeCode: string; rationale: string }>;
+}
+
+export interface GeminiPlanError {
+  ok: false;
+  errorMessage: string;
+}
+
+export type GeminiPlanResult = GeminiPlanInsights | GeminiPlanError;
+
+function getClient(): GoogleGenAI | null {
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
+    return null;
+  }
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+}
+
+function formatGeminiError(err: unknown): string {
+  const rawMsg = err instanceof Error ? err.message : String(err);
+  if (rawMsg.includes('503') || rawMsg.includes('UNAVAILABLE') || rawMsg.includes('TIMEOUT')) {
+    return 'Gemini AI xizmati hozir vaqtincha yuqori yuklamada (503). Deterministik funksiyalar orqali aniq hisob-kitoblar bajarildi — bir necha soniyadan so‘ng qayta sinashingiz mumkin.';
+  }
+  if (rawMsg.includes('API_KEY_INVALID') || rawMsg.includes('403') || rawMsg.includes('401')) {
+    return 'Gemini API kaliti tasdiqlanmadi. Settings > Secrets bo‘limida GEMINI_API_KEY qiymatini tekshiring.';
+  }
+  return 'Gemini AI bilan bog‘lanishda xatolik yuz berdi. Deterministik hisob-kitoblar natijasi ko‘rsatildi.';
+}
+
+export async function analyzeDispatchPlanWithGemini(
+  state: AppState,
+  plan: PlannerOutput
+): Promise<GeminiPlanResult> {
+  const ai = getClient();
+  if (!ai) {
+    return {
+      ok: false,
+      errorMessage:
+        'GEMINI_API_KEY sozlanmagan. Deterministik sig‘im rejalashtiruvchisi ishlatildi; AI tahlili uchun Settings > Secrets bo‘limida API kalitini tekshiring.',
+    };
+  }
+
+  const fleetSnapshot = state.vehicles.map((v) => {
+    const drv = state.drivers.find((d) => d.id === v.driverId);
+    return {
+      plateNumber: v.plateNumber,
+      model: v.model,
+      type: v.type,
+      capacityKg: v.capacityKg,
+      currentLoadKg: v.currentLoadKg,
+      fuelConsumptionPer100Km: v.fuelConsumptionPer100Km,
+      status: v.status,
+      driver: drv ? `${drv.fullName} (${drv.availability})` : 'Tayinlanmagan',
+      mahallas: v.assignedMahallaIds.map((id) => state.mahallas.find((m) => m.id === id)?.name ?? id),
+    };
+  });
+
+  const routeSummary = plan.proposedRoutes.map((r: RoutePlan) => {
+    const veh = state.vehicles.find((v) => v.id === r.vehicleId);
+    return {
+      routeCode: r.code,
+      title: r.title,
+      vehiclePlate: veh?.plateNumber ?? r.vehicleId,
+      vehicleCapacityKg: veh?.capacityKg ?? 3200,
+      totalEstimatedKg: r.totalEstimatedKg,
+      stopCount: r.stops.length,
+      streets: r.streetNames,
+      estimatedDistanceKm: r.estimatedDistanceKm,
+      estimatedFuelL: r.estimatedFuelL,
+      tripSequence: r.tripSequence,
+      requiresUnloadBeforeNextTrip: r.requiresUnloadBeforeNextTrip,
+      hasPreservedDeadlines: r.stops.some((s) => Boolean(s.preservedFromRouteId)),
+      explicitRequestCount: r.stops.filter((s) => Boolean(s.requestId)).length,
+      businessStopCount: r.stops.filter((s) => s.kind === 'biznes').length,
+    };
+  });
+
+  const promptPayload = {
+    pendingRequestsCount: state.requests.filter((r) => r.status === 'Kutilmoqda').length,
+    activeBusinessContracts: state.contracts.filter((c) => c.status === 'Faol').length,
+    splitStreets: plan.splitStreets,
+    deterministicWarnings: plan.warnings,
+    fleet: fleetSnapshot,
+    proposedRoutes: routeSummary,
+  };
+
+  const maxAttempts = 2;
+  let lastError: unknown = null;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const response = await Promise.race([
+        ai.models.generateContent({
+          model: 'gemini-4-hydrogen',
+          contents: `Quyidagi OlibKet chiqindi logistikasi real holati va deterministik reja ma’lumotlarini tahlil qiling va o‘zbek lotin alifbosida aniq, amaliy dispetcher xulosasini JSON shaklida bering:\n${JSON.stringify(promptPayload)}`,
+          config: {
+            systemInstruction:
+              'Siz O‘zbekistonning OlibKet chiqindi yig‘ish va logistika platformasi uchun AI dispetcher yordamchisisiz. Barcha javoblar faqat o‘zbek lotin alifbosida, aniq raqamlar (kg, L, mashina raqami, ko‘cha nomi) bilan, qisqa va professional tilda bo‘lishi shart. Hech qachon sig‘imdan oshishni tavsiya qilmang. Agar ko‘cha bir nechta reysga bo‘lingan bo‘lsa, yuk tushirish ketma-ketligini alohida ta’kidlang.',
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                headline: { type: Type.STRING },
+                summary: { type: Type.STRING },
+                efficiencyTip: { type: Type.STRING },
+                riskAlerts: { type: Type.ARRAY, items: { type: Type.STRING } },
+                routeNotes: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      routeCode: { type: Type.STRING },
+                      rationale: { type: Type.STRING },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        }),
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error('TIMEOUT_503')), 9000)
+        ),
+      ]);
+
+      const rawText = (response.text ?? '').trim();
+      if (!rawText) {
+        return { ok: false, errorMessage: 'Gemini modeli bo‘sh javob qaytardi.' };
+      }
+
+      const parsed = JSON.parse(rawText) as Partial<GeminiPlanInsights>;
+      return {
+        ok: true,
+        headline: parsed.headline || 'AI dispetcher marshrut rejasi tayyor',
+        summary:
+          parsed.summary ||
+          'Sig‘im cheklovlari va majburiy muddatlar asosida maqbul marshrutlar shakllantirildi.',
+        efficiencyTip:
+          parsed.efficiencyTip ||
+          'Ko‘cha bo‘yicha ketma-ket yig‘im va o‘z vaqtida poligonga tushirish yoqilg‘i sarfini kamaytiradi.',
+        riskAlerts: Array.isArray(parsed.riskAlerts) ? parsed.riskAlerts.slice(0, 4) : [],
+        routeNotes: Array.isArray(parsed.routeNotes) ? parsed.routeNotes : [],
+      };
+    } catch (err) {
+      lastError = err;
+      const msg = err instanceof Error ? err.message : String(err);
+      const isTransient = msg.includes('503') || msg.includes('UNAVAILABLE') || msg.includes('429');
+      if (isTransient && attempt < maxAttempts) {
+        await new Promise((r) => setTimeout(r, 600));
+        continue;
+      }
+      break;
+    }
+  }
+
+  return { ok: false, errorMessage: formatGeminiError(lastError) };
+}
+
+// ============================================================================
+// VIRTUAL AI DISPATCHER COPILOT — Structured Function Calling + Deterministic Math
+// ============================================================================
+
+const COPILOT_TOOL_DECLARATIONS: FunctionDeclaration[] = [
+  {
+    name: 'analyzeDemandAndOverdue',
+    description:
+      'Analyze current household collection requests, overdue mandatory obligations, urgent breakdown queue, active business contract obligations, and 24-72h street accumulation forecast.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        includeScheduled: {
+          type: Type.BOOLEAN,
+          description: 'Whether to include scheduled household obligations alongside explicit requests.',
+        },
+      },
+    },
+  },
+  {
+    name: 'inspectFleetAndCapacity',
+    description:
+      'Inspect all municipal and special vehicles, remaining payload capacity (capacityKg - currentLoadKg), operational status, fuel consumption, and driver availability.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {},
+    },
+  },
+  {
+    name: 'simulateDailyRoutePlan',
+    description:
+      'Run the deterministic capacity-aware route planner to preview complete daily trips, oversized street splits, unloading requirements, distances, and fuel without modifying live routes until dispatcher approves.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        includeScheduled: {
+          type: Type.BOOLEAN,
+          description: 'Include scheduled households due today.',
+        },
+      },
+    },
+  },
+  {
+    name: 'analyzeBreakdownRecovery',
+    description:
+      'Inspect any broken routes, preserved completed collections, remaining unserved stops, and compute compatible replacement vehicle recommendations and multi-trip splits.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {},
+    },
+  },
+  {
+    name: 'analyzeSpecialWasteOrders',
+    description:
+      'Analyze construction and bulky special waste orders (Yangi, NarxTaklifQilindi, QabulQilindi, Tayinlandi) and compatible Maxsus vehicle readiness.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {},
+    },
+  },
+  {
+    name: 'evaluateEconomicEfficiency',
+    description:
+      'Run deterministic comparison between conventional dispatching and OlibKet optimized dispatching at equivalent coverage, returning exact trip savings, fuel, cost (UZS), and CO2 efficiency.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {},
+    },
+  },
+];
+
+function executeCopilotTool(
+  toolName: string,
+  args: Record<string, unknown>,
+  state: AppState
+): Record<string, unknown> {
+  const nowMs = Date.now();
+  switch (toolName) {
+    case 'analyzeDemandAndOverdue': {
+      const includeScheduled = args.includeScheduled !== false;
+      const obligations = buildPendingObligations(state, {
+        includeScheduledHouseholds: includeScheduled,
+        nowMs,
+      });
+      const overdue = obligations.filter((o) => Date.parse(o.mandatoryDeadline) < nowMs);
+      const businessObl = obligations.filter((o) => o.kind === 'biznes');
+      const byStreet: Record<string, { stops: number; kg: number; overdue: number }> = {};
+      for (const o of obligations) {
+        if (!byStreet[o.streetName]) byStreet[o.streetName] = { stops: 0, kg: 0, overdue: 0 };
+        byStreet[o.streetName].stops += 1;
+        byStreet[o.streetName].kg += o.estimatedKg;
+        if (Date.parse(o.mandatoryDeadline) < nowMs) byStreet[o.streetName].overdue += 1;
+      }
+      const forecast = computeWasteForecasts(state, {}, nowMs);
+      return {
+        totalPendingObligations: obligations.length,
+        totalPendingWeightKg: obligations.reduce((s, o) => s + o.estimatedKg, 0),
+        explicitResidentRequests: state.requests.filter((r) => r.status === 'Kutilmoqda').length,
+        overdueObligationsCount: overdue.length,
+        activeBusinessContractObligations: businessObl.length,
+        activeBusinessWeightKg: businessObl.reduce((s, o) => s + o.estimatedKg, 0),
+        unresolvedUrgentQueueCount: state.urgentQueue.filter((u) => !u.resolvedRouteId).length,
+        streetDemandBreakdown: byStreet,
+        streetsRequiringService24h: forecast.streets
+          .filter((s) => s.needsServiceIn24h)
+          .map((s) => ({ streetName: s.streetName, projected24hKg: s.projected24hKg })),
+      };
+    }
+    case 'inspectFleetAndCapacity': {
+      return {
+        vehicles: state.vehicles.map((v) => {
+          const drv = state.drivers.find((d) => d.id === v.driverId);
+          return {
+            plateNumber: v.plateNumber,
+            model: v.model,
+            type: v.type,
+            status: v.status,
+            capacityKg: v.capacityKg,
+            currentLoadKg: v.currentLoadKg,
+            remainingPayloadKg: Math.max(0, v.capacityKg - v.currentLoadKg),
+            isFull: v.isFull,
+            fuelConsumptionPer100Km: v.fuelConsumptionPer100Km,
+            driverName: drv?.fullName ?? 'Tayinlanmagan',
+            driverAvailability: drv?.availability ?? 'Nomalum',
+            assignedMahallas: v.assignedMahallaIds.map(
+              (id) => state.mahallas.find((m) => m.id === id)?.name ?? id
+            ),
+          };
+        }),
+      };
+    }
+    case 'simulateDailyRoutePlan': {
+      const includeScheduled = args.includeScheduled !== false;
+      const previewState: AppState = {
+        ...state,
+        routes: state.routes.filter((r) => r.status !== 'Taklif'),
+      };
+      const plan = generateCapacityAwareRoutes(previewState, {
+        includeScheduledHouseholds: includeScheduled,
+        nowMs,
+      });
+      return {
+        proposedTripsCount: plan.proposedRoutes.length,
+        splitStreets: plan.splitStreets,
+        warnings: plan.warnings,
+        trips: plan.proposedRoutes.map((r) => {
+          const v = state.vehicles.find((vv) => vv.id === r.vehicleId);
+          return {
+            code: r.code,
+            title: r.title,
+            vehiclePlate: v?.plateNumber ?? r.vehicleId,
+            vehicleCapacityKg: v?.capacityKg ?? 3200,
+            stopCount: r.stops.length,
+            totalEstimatedKg: r.totalEstimatedKg,
+            estimatedDistanceKm: r.estimatedDistanceKm,
+            estimatedFuelL: r.estimatedFuelL,
+            requiresUnloadBeforeNextTrip: r.requiresUnloadBeforeNextTrip,
+            streets: r.streetNames,
+            businessStops: r.stops.filter((s) => s.kind === 'biznes').length,
+          };
+        }),
+      };
+    }
+    case 'analyzeBreakdownRecovery': {
+      const brokenRoutes = state.routes.filter((r) => r.status === 'Buzilgan');
+      if (brokenRoutes.length === 0) {
+        return {
+          hasBrokenRoutes: false,
+          unresolvedUrgentQueueCount: state.urgentQueue.filter((u) => !u.resolvedRouteId).length,
+          message: 'Hozirda buzilgan faol reyslar mavjud emas.',
+        };
+      }
+      return {
+        hasBrokenRoutes: true,
+        brokenRoutes: brokenRoutes.map((br) => {
+          const recovery = buildBreakdownRecoveryProposals(state, br, undefined, nowMs);
+          return {
+            routeCode: br.code,
+            reason: br.breakdownInfo?.reason ?? 'Texnik nosozlik',
+            preservedCompletedStops: br.breakdownInfo?.preservedStopCount ?? 0,
+            remainingStops: br.breakdownInfo?.remainingStopCount ?? 0,
+            remainingWeightKg: br.breakdownInfo?.remainingWeightKg ?? 0,
+            recommendedVehicles: recovery.recommendations.map((rec) => ({
+              plateNumber: rec.vehicle.plateNumber,
+              availableCapacityKg: rec.availableCapacityKg,
+              coversAllRemaining: rec.coversAllRemaining,
+            })),
+            proposedRecoveryTripsCount: recovery.proposedRecoveryRoutes.length,
+            wasSplitIntoMultipleTrips: recovery.wasSplitIntoMultipleTrips,
+            placedInUrgentQueueCount: recovery.urgentQueueItems.length,
+            summaryMessage: recovery.summaryMessage,
+          };
+        }),
+      };
+    }
+    case 'analyzeSpecialWasteOrders': {
+      const specialVehicles = state.vehicles.filter((v) => v.type === 'Maxsus');
+      return {
+        totalSpecialOrders: state.specialOrders.length,
+        orders: state.specialOrders.map((o) => ({
+          id: o.id,
+          requesterName: o.requesterName,
+          requesterType: o.requesterType,
+          wasteType: o.wasteType,
+          estimatedKg: o.estimatedKg,
+          status: o.status,
+          quotedPriceUzs: o.quotedPriceUzs ?? null,
+        })),
+        specialVehicles: specialVehicles.map((v) => ({
+          plateNumber: v.plateNumber,
+          model: v.model,
+          capacityKg: v.capacityKg,
+          status: v.status,
+        })),
+      };
+    }
+    case 'evaluateEconomicEfficiency': {
+      const sim = runRouteComparisonSimulation(state);
+      const env = computeEnvironmentalImpact(state);
+      return {
+        equivalentCoverageVerified: sim.equivalentCoverageVerified,
+        householdsServed: sim.optimized.householdsServed,
+        wasteCollectedKg: sim.optimized.wasteCollectedKg,
+        conventionalTrips: sim.conventional.tripsCount,
+        optimizedTrips: sim.optimized.tripsCount,
+        tripsSaved: sim.deltas.tripsSaved,
+        distanceSavedKm: sim.deltas.distanceSavedKm,
+        fuelSavedL: sim.deltas.fuelSavedL,
+        fuelCostSavedUzs: sim.deltas.fuelCostSavedUzs,
+        operationalSavingsUzs: sim.deltas.operationalSavingsUzs,
+        co2AvoidedKg: sim.deltas.co2AvoidedKg,
+        conventionalUtilizationPct: sim.conventional.vehicleUtilizationPercent,
+        optimizedUtilizationPct: sim.optimized.vehicleUtilizationPercent,
+        co2FactorReference: env.emissionsConfig.factorReference,
+      };
+    }
+    default:
+      return { error: `Noma’lum funksiya: ${toolName}` };
+  }
+}
+
+function deriveCopilotProposal(
+  userQuery: string,
+  state: AppState
+): CopilotProposalAction | null {
+  const q = userQuery.toLowerCase();
+  const brokenUnresolved = state.routes.find(
+    (r) =>
+      r.status === 'Buzilgan' &&
+      r.breakdownInfo &&
+      !r.breakdownInfo.reassignedRouteId &&
+      (!r.breakdownInfo.proposedRecoveryRouteIds ||
+        r.breakdownInfo.proposedRecoveryRouteIds.length === 0)
+  );
+
+  if (brokenUnresolved && (q.includes('buzil') || q.includes('zaxira') || q.includes('nosoz') || q.includes('tikla'))) {
+    const rec = buildBreakdownRecoveryProposals(state, brokenUnresolved);
+    if (rec.recommendations.length > 0) {
+      return {
+        type: 'PROPOSE_BREAKDOWN_RECOVERY',
+        label: `${brokenUnresolved.code} uchun zaxira tiklash taklifini yaratish`,
+        description: rec.summaryMessage,
+        brokenRouteId: brokenUnresolved.id,
+        recommendedVehicleId: rec.recommendations[0].vehicle.id,
+        applied: false,
+      };
+    }
+  }
+
+  const pendingCount = buildPendingObligations(state, { includeScheduledHouseholds: true }).length;
+  if (
+    pendingCount > 0 &&
+    (q.includes('reja') ||
+      q.includes('marshrut') ||
+      q.includes('kunlik') ||
+      q.includes('bo‘l') ||
+      q.includes('muddat') ||
+      q.includes('biznes'))
+  ) {
+    return {
+      type: 'GENERATE_DAILY_PLAN',
+      label: 'Taklif qilingan kunlik marshrutlarni yaratish (Dispetcher tasdig‘i bilan)',
+      description: `Joriy ${pendingCount} ta majburiyat bo‘yicha 3 200 kg sig‘imga mos marshrut takliflarini shakllantiradi va tasdiqlash ro‘yxatiga qo‘shadi.`,
+      applied: false,
+    };
+  }
+
+  return null;
+}
+
+function buildDeterministicCopilotFallback(
+  state: AppState,
+  userQuery: string,
+  geminiError: string | null
+): CopilotMessage {
+  const demand = executeCopilotTool('analyzeDemandAndOverdue', { includeScheduled: true }, state);
+  const plan = executeCopilotTool('simulateDailyRoutePlan', { includeScheduled: true }, state);
+  const econ = executeCopilotTool('evaluateEconomicEfficiency', {}, state);
+  const broken = executeCopilotTool('analyzeBreakdownRecovery', {}, state);
+  const special = executeCopilotTool('analyzeSpecialWasteOrders', {}, state);
+
+  const lines: string[] = [];
+  lines.push(
+    `Talab tahlili: hozirda ${demand.totalPendingObligations} ta majburiyat (${Number(demand.totalPendingWeightKg).toLocaleString('uz-UZ')} kg), shundan ${demand.overdueObligationsCount} ta muddati o‘tgan va ${demand.activeBusinessContractObligations} ta faol biznes shartnomasi mavjud.`
+  );
+  const tripsCount = Number(plan.proposedTripsCount ?? 0);
+  if (tripsCount > 0) {
+    const splitList = (plan.splitStreets as Array<{ streetName: string; totalKg: number; tripCount: number }>) ?? [];
+    const splitNote =
+      splitList.length > 0
+        ? ` Sig‘imdan oshgan ko‘chalar (${splitList.map((s) => `${s.streetName}: ${s.tripCount} reys`).join(', ')}) yuk tushirish bosqichlari bilan ajratildi.`
+        : '';
+    lines.push(`Kunlik deterministik reja: ${tripsCount} ta sig‘imga mos reys taklif qilinadi.${splitNote}`);
+  }
+  if (broken.hasBrokenRoutes) {
+    lines.push(`Texnik nosozlik nazorati: buzilgan reys bo‘yicha zaxira mashina tiklash rejasi tayyorlandi.`);
+  }
+  lines.push(
+    `Maxsus chiqindi buyurtmalari: ${special.totalSpecialOrders} ta buyurtma qayd etilgan. Iqtisodiy samaradorlik: teng qamrovda ${econ.tripsSaved} ta reys, ${econ.fuelSavedL} L dizel (${Number(econ.operationalSavingsUzs).toLocaleString('uz-UZ')} so‘m) va ${econ.co2AvoidedKg} kg CO2 tejalishi prognoz qilinmoqda.`
+  );
+
+  const riskAlerts: string[] = [];
+  if (Number(demand.overdueObligationsCount) > 0) {
+    riskAlerts.push(`${demand.overdueObligationsCount} ta muddati o‘tgan majburiyat birinchi navbatga qo‘yildi.`);
+  }
+  if (Number(demand.unresolvedUrgentQueueCount) > 0) {
+    riskAlerts.push(`Shoshilinch navbatda ${demand.unresolvedUrgentQueueCount} ta bajarilmagan nuqta mavjud.`);
+  }
+
+  return {
+    id: `cpl-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+    role: 'assistant',
+    text: lines.join(' '),
+    createdAt: new Date().toISOString(),
+    provider: 'Deterministik',
+    toolsCalled: [
+      'analyzeDemandAndOverdue',
+      'simulateDailyRoutePlan',
+      'analyzeBreakdownRecovery',
+      'analyzeSpecialWasteOrders',
+      'evaluateEconomicEfficiency',
+    ],
+    economicSummary: `Teng qamrovda ${econ.tripsSaved} ta reys, ${econ.fuelSavedL} L yoqilg‘i, ${Number(econ.operationalSavingsUzs).toLocaleString('uz-UZ')} so‘m va ${econ.co2AvoidedKg} kg CO2 tejalishi (PROGNOZ).`,
+    riskAlerts,
+    proposal: deriveCopilotProposal(userQuery, state),
+    geminiError,
+  };
+}
+
+export async function runVirtualDispatcherCopilot(
+  state: AppState,
+  userMessage: string
+): Promise<CopilotMessage> {
+  const ai = getClient();
+  if (!ai) {
+    return buildDeterministicCopilotFallback(
+      state,
+      userMessage,
+      'GEMINI_API_KEY sozlanmagan — deterministik tahlil funksiyalari orqali javob shakllantirildi.'
+    );
+  }
+
+  const systemInstruction =
+    'Siz OlibKet chiqindi logistikasi platformasining Virtual AI Dispetcher kopilotisiz. Har doim mavjud deterministik funksiyalarni (tools) chaqirib real ma’lumotlarni oling. Barcha matematik hisob-kitoblarni faqat funksiyalar qaytargan aniq raqamlarga tayaning, hech qachon raqam to‘qimang va ortiqcha yuklashni tavsiya qilmang. Barcha operatsion qarorlar dispetcher tasdig‘ini talab qiladi. Javobni faqat o‘zbek lotin alifbosida, aniq, tushunarli va tuzilgan shaklda (3-5 gap) bering.';
+
+  const tools = [{ functionDeclarations: COPILOT_TOOL_DECLARATIONS }];
+  const toolsCalled: string[] = [];
+
+  try {
+    const turn1 = await Promise.race([
+      ai.models.generateContent({
+        model: 'gemini-4-hydrogen',
+        contents: [{ role: 'user', parts: [{ text: userMessage }] }],
+        config: {
+          systemInstruction,
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          tools,
+        },
+      }),
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error('TIMEOUT_503')), 10000)
+      ),
+    ]);
+
+    const functionCalls = turn1.functionCalls;
+    let finalText = (turn1.text ?? '').trim();
+
+    if (functionCalls && functionCalls.length > 0) {
+      const previousContent = turn1.candidates?.[0]?.content;
+      const responseParts = functionCalls.map((fc) => {
+        const name = fc.name ?? 'analyzeDemandAndOverdue';
+        toolsCalled.push(name);
+        const result = executeCopilotTool(
+          name,
+          (fc.args as Record<string, unknown>) ?? {},
+          state
+        );
+        return {
+          functionResponse: {
+            id: fc.id,
+            name,
+            response: { result },
+          },
+        };
+      });
+
+      const contentsTurn2 = [
+        { role: 'user' as const, parts: [{ text: userMessage }] },
+        ...(previousContent ? [previousContent] : []),
+        { role: 'user' as const, parts: responseParts },
+      ];
+
+      const turn2 = await Promise.race([
+        ai.models.generateContent({
+          model: 'gemini-4-hydrogen',
+          contents: contentsTurn2,
+          config: {
+            systemInstruction,
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            tools,
+          },
+        }),
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error('TIMEOUT_503')), 10000)
+        ),
+      ]);
+
+      finalText = (turn2.text ?? '').trim();
+    }
+
+    if (!finalText) {
+      return buildDeterministicCopilotFallback(state, userMessage, null);
+    }
+
+    const econ = executeCopilotTool('evaluateEconomicEfficiency', {}, state);
+    const demand = executeCopilotTool('analyzeDemandAndOverdue', { includeScheduled: true }, state);
+    const riskAlerts: string[] = [];
+    if (Number(demand.overdueObligationsCount) > 0) {
+      riskAlerts.push(`${demand.overdueObligationsCount} ta muddati o‘tgan majburiyat ustuvor tartibda.`);
+    }
+    if (Number(demand.unresolvedUrgentQueueCount) > 0) {
+      riskAlerts.push(`Shoshilinch navbatda ${demand.unresolvedUrgentQueueCount} ta nuqta zaxira kutmoqda.`);
+    }
+
+    return {
+      id: `cpl-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+      role: 'assistant',
+      text: finalText,
+      createdAt: new Date().toISOString(),
+      provider: 'Gemini',
+      toolsCalled: toolsCalled.length > 0 ? Array.from(new Set(toolsCalled)) : ['analyzeDemandAndOverdue'],
+      economicSummary: `Teng qamrovda ${econ.tripsSaved} ta reys, ${econ.fuelSavedL} L dizel, ${Number(econ.operationalSavingsUzs).toLocaleString('uz-UZ')} so‘m va ${econ.co2AvoidedKg} kg CO2 tejalishi (PROGNOZ).`,
+      riskAlerts,
+      proposal: deriveCopilotProposal(userMessage, state),
+      geminiError: null,
+    };
+  } catch (err) {
+    return buildDeterministicCopilotFallback(state, userMessage, formatGeminiError(err));
+  }
+}

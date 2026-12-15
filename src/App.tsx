@@ -1,0 +1,228 @@
+import { useCallback, useEffect, useState } from 'react';
+import type { AppViewId } from './shared/types';
+import { api, type StateEnvelope } from './lib/api';
+import { LandingPage } from './components/LandingPage';
+import { WorkspaceShell } from './components/WorkspaceShell';
+import { HouseholdDashboard } from './components/HouseholdDashboard';
+import { DispatcherDashboard } from './components/DispatcherDashboard';
+import { DriverDashboard } from './components/DriverDashboard';
+import { BusinessDashboard } from './components/BusinessDashboard';
+import { AdminDashboard } from './components/AdminDashboard';
+import { SimulatorPage } from './components/SimulatorPage';
+import { ForecastPage } from './components/ForecastPage';
+import { MahallaHeatmapPage } from './components/MahallaHeatmapPage';
+import { EnvironmentalDashboard } from './components/EnvironmentalDashboard';
+import { RegionalMonitoringPage } from './components/RegionalMonitoringPage';
+
+const VALID_VIEWS: AppViewId[] = [
+  'aholi',
+  'haydovchi',
+  'dispetcher',
+  'biznes',
+  'admin',
+  'simulator',
+  'forecast',
+  'heatmap',
+  'environment',
+  'regional',
+];
+
+function readInitialView(): AppViewId | null {
+  if (typeof window === 'undefined') return null;
+  const params = new URLSearchParams(window.location.search);
+  const viewParam = (params.get('view') || params.get('role')) as AppViewId | null;
+  if (viewParam && VALID_VIEWS.includes(viewParam)) return viewParam;
+  if (params.get('autostart') === '1') return 'dispetcher';
+  return null;
+}
+
+export default function App() {
+  const [envelope, setEnvelope] = useState<StateEnvelope | null>(null);
+  const [activeView, setActiveView] = useState<AppViewId | null>(() => readInitialView());
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [resetting, setResetting] = useState(false);
+  const [banner, setBanner] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+
+  const loadState = useCallback(async () => {
+    setLoading(true);
+    setLoadError(null);
+    try {
+      const data = await api.getState();
+      setEnvelope(data);
+    } catch (err) {
+      setLoadError(
+        err instanceof Error
+          ? err.message
+          : 'Server bilan bog‘lanishda xatolik yuz berdi.'
+      );
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadState();
+  }, [loadState]);
+
+  const handleSelectView = useCallback((view: AppViewId) => {
+    setActiveView(view);
+    setBanner(null);
+    const url = new URL(window.location.href);
+    url.searchParams.set('role', view);
+    url.searchParams.delete('view');
+    window.history.replaceState({}, '', url.toString());
+    window.scrollTo({ top: 0, behavior: 'instant' });
+  }, []);
+
+  const handleGoHome = useCallback(() => {
+    setActiveView(null);
+    setBanner(null);
+    const url = new URL(window.location.href);
+    url.searchParams.delete('role');
+    url.searchParams.delete('view');
+    window.history.replaceState({}, '', url.toString());
+    window.scrollTo({ top: 0, behavior: 'instant' });
+  }, []);
+
+  const handleSync = useCallback((nextEnvelope: StateEnvelope, successText?: string) => {
+    setEnvelope(nextEnvelope);
+    if (successText) {
+      setBanner({ type: 'success', text: successText });
+    }
+  }, []);
+
+  const handleError = useCallback((errorText: string) => {
+    setBanner({ type: 'error', text: errorText });
+  }, []);
+
+  const handleResetDemo = async () => {
+    setResetting(true);
+    try {
+      const next = await api.resetSession();
+      setEnvelope(next);
+      setBanner({
+        type: 'success',
+        text: 'Demo sessiya ma’lumotlari boshlang‘ich holatga (2 mahalla, 4 ko‘cha, 300 xonadon) tiklandi.',
+      });
+    } catch (err) {
+      setBanner({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Demo bazani tiklashda xatolik.',
+      });
+    } finally {
+      setResetting(false);
+    }
+  };
+
+  if (loading && !envelope) {
+    return (
+      <div className="min-h-screen bg-[#F7FAF8] flex items-center justify-center p-6">
+        <div className="max-w-sm w-full bg-white border border-[#DCE7E0] rounded-xl p-6 text-center space-y-2">
+          <p className="font-display text-xl font-extrabold text-[#14532D]">OlibKet</p>
+          <p className="text-sm text-[#42584C]">Demo sessiya va ma’lumotlar yuklanmoqda...</p>
+        </div>
+      </div>
+    );
+  }
+
+  if (loadError || !envelope) {
+    return (
+      <div className="min-h-screen bg-[#F7FAF8] flex items-center justify-center p-6">
+        <div className="max-w-md w-full bg-white border border-red-200 rounded-xl p-6 text-center space-y-4">
+          <h1 className="font-display text-xl font-bold text-[#0F1F17]">
+            Ma’lumotlarni yuklab bo‘lmadi
+          </h1>
+          <p className="text-sm text-red-700">{loadError ?? 'Noma’lum xatolik'}</p>
+          <button
+            type="button"
+            onClick={() => void loadState()}
+            className="px-5 py-2.5 text-sm font-semibold text-white bg-[#15803D] hover:bg-[#166534] rounded-lg cursor-pointer"
+          >
+            Qayta urinish
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  if (!activeView) {
+    return (
+      <LandingPage
+        state={envelope.state}
+        analytics={envelope.analytics}
+        pendingObligationsCount={envelope.pendingObligationsCount}
+        onSelectRole={handleSelectView}
+      />
+    );
+  }
+
+  return (
+    <WorkspaceShell
+      activeView={activeView}
+      onSelectView={handleSelectView}
+      onGoHome={handleGoHome}
+      onResetDemo={handleResetDemo}
+      resetting={resetting}
+      bannerMessage={banner}
+      onDismissBanner={() => setBanner(null)}
+    >
+      {activeView === 'aholi' && (
+        <HouseholdDashboard
+          state={envelope.state}
+          onSync={handleSync}
+          onError={handleError}
+        />
+      )}
+      {activeView === 'dispetcher' && (
+        <DispatcherDashboard
+          state={envelope.state}
+          onSync={handleSync}
+          onError={handleError}
+          onOpenView={handleSelectView}
+        />
+      )}
+      {activeView === 'haydovchi' && (
+        <DriverDashboard
+          state={envelope.state}
+          onSync={handleSync}
+          onError={handleError}
+        />
+      )}
+      {activeView === 'biznes' && (
+        <BusinessDashboard
+          state={envelope.state}
+          onSync={handleSync}
+          onError={handleError}
+        />
+      )}
+      {activeView === 'admin' && (
+        <AdminDashboard
+          state={envelope.state}
+          analytics={envelope.analytics}
+          onSync={handleSync}
+          onError={handleError}
+        />
+      )}
+      {activeView === 'simulator' && <SimulatorPage state={envelope.state} />}
+      {activeView === 'forecast' && (
+        <ForecastPage
+          state={envelope.state}
+          onSync={handleSync}
+          onError={handleError}
+        />
+      )}
+      {activeView === 'heatmap' && <MahallaHeatmapPage state={envelope.state} />}
+      {activeView === 'environment' && (
+        <EnvironmentalDashboard
+          state={envelope.state}
+          onSync={handleSync}
+          onError={handleError}
+        />
+      )}
+      {activeView === 'regional' && (
+        <RegionalMonitoringPage state={envelope.state} onError={handleError} />
+      )}
+    </WorkspaceShell>
+  );
+}
