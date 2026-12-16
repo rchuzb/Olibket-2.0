@@ -4,9 +4,6 @@ import {
   BarChart3,
   Briefcase,
   Building2,
-  Calculator,
-  ClipboardCheck,
-  Coins,
   Cpu,
   Globe2,
   Home,
@@ -16,7 +13,6 @@ import {
   Map as MapIcon,
   MapPin,
   Menu,
-  Presentation,
   Radio,
   RotateCcw,
   Scale,
@@ -67,13 +63,6 @@ const NAV_ENTERPRISE: Array<{ id: AppViewId; label: string; desc: string; icon: 
   { id: 'gov-integration', label: 'Davlat integratsiyasi', desc: 'Toza Makon · Eksport', icon: Landmark },
 ];
 
-const NAV_STRATEGY: Array<{ id: AppViewId; label: string; desc: string; icon: typeof Home }> = [
-  { id: 'hackathon-demo', label: 'Xakaton demo', desc: '10 bosqichli taqdimot', icon: Presentation },
-  { id: 'roi-calculator', label: 'Korxona ROI', desc: 'Iqtisodiy samaradorlik', icon: Calculator },
-  { id: 'business-model', label: 'Biznes modeli', desc: 'B2B SaaS · 0 so‘m aholi', icon: Coins },
-  { id: 'pilot-evidence', label: 'Pilot natijalari', desc: 'Gipoteza va dalillar', icon: ClipboardCheck },
-];
-
 export function WorkspaceShell({
   activeView,
   territoryId,
@@ -87,6 +76,143 @@ export function WorkspaceShell({
   children,
 }: WorkspaceShellProps) {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+
+  // Clean, distraction-free citizen shell for Aholi (hides administrative sidebar/links while keeping quick demo role switcher)
+  if (activeView === 'aholi') {
+    return (
+      <div className="min-h-screen bg-[#F7FAF8] text-[#0F1F17] flex flex-col">
+        <header className="sticky top-0 z-30 h-14 lg:h-16 bg-white/95 backdrop-blur border-b border-[#DCE7E0] px-4 lg:px-8 flex items-center justify-between gap-4">
+          <button
+            type="button"
+            onClick={onGoHome}
+            className="font-display text-xl font-extrabold tracking-tight text-[#14532D] cursor-pointer whitespace-nowrap shrink-0 min-h-[44px] inline-flex items-center"
+          >
+            OlibKet
+          </button>
+
+          {/* Desktop Quick Role Switcher (Demo mode) */}
+          <div className="hidden lg:flex items-center gap-1 p-1 bg-[#F2F7F4] rounded-xl border border-[#DCE7E0]">
+            {NAV_ROLES.map((item) => {
+              const active = activeView === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => onSelectView(item.id)}
+                  className={`px-3.5 py-1.5 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    active
+                      ? 'bg-white text-[#14532D] shadow-xs'
+                      : 'text-[#42584C] hover:text-[#0F1F17]'
+                  }`}
+                >
+                  {item.label}
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Mobile Quick Role Switcher Trigger (only 5 roles, zero admin links) */}
+          <button
+            type="button"
+            onClick={() => setMobileMenuOpen(true)}
+            className="lg:hidden inline-flex items-center gap-2 px-3.5 min-h-[44px] text-sm font-semibold text-[#14532D] bg-[#ECFDF3] hover:bg-[#DCFCE7] border border-[#BBF7D0] rounded-xl cursor-pointer whitespace-nowrap shrink-0"
+          >
+            <LayoutGrid className="w-4 h-4" aria-hidden="true" />
+            <span>Rollar</span>
+          </button>
+        </header>
+
+        {mobileMenuOpen && (
+          <div className="fixed inset-0 z-50 lg:hidden flex justify-end">
+            <div
+              className="fixed inset-0 bg-black/40"
+              onClick={() => setMobileMenuOpen(false)}
+              aria-hidden="true"
+            />
+            <div className="relative w-72 max-w-[85vw] bg-white h-full flex flex-col shadow-xl z-10">
+              <div className="h-14 px-4 flex items-center justify-between border-b border-[#DCE7E0]">
+                <span className="font-display text-base font-bold text-[#14532D]">
+                  Rolni almashtirish
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setMobileMenuOpen(false)}
+                  aria-label="Yopish"
+                  className="min-h-[44px] min-w-[44px] flex items-center justify-center text-[#374B40] hover:bg-[#F3F8F5] rounded-lg cursor-pointer"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+              <div className="p-3 space-y-2 flex-1 overflow-y-auto">
+                {NAV_ROLES.map((item) => {
+                  const Icon = item.icon;
+                  const active = activeView === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => {
+                        setMobileMenuOpen(false);
+                        onSelectView(item.id);
+                      }}
+                      className={`w-full flex items-center gap-3 px-3.5 min-h-[52px] rounded-xl text-left transition-colors cursor-pointer ${
+                        active
+                          ? 'bg-[#ECFDF3] text-[#14532D] font-semibold'
+                          : 'text-[#374B40] hover:bg-[#F3F8F5]'
+                      }`}
+                    >
+                      <Icon
+                        className={`w-5 h-5 shrink-0 ${active ? 'text-[#15803D]' : 'text-[#526B5D]'}`}
+                        aria-hidden="true"
+                      />
+                      <span className="text-base">{item.label}</span>
+                    </button>
+                  );
+                })}
+                <div className="h-px bg-[#E7F0EA] my-2" />
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMobileMenuOpen(false);
+                    onGoHome();
+                  }}
+                  className="w-full flex items-center gap-3 px-3.5 min-h-[52px] rounded-xl text-base font-medium text-[#374B40] hover:bg-[#F3F8F5] cursor-pointer"
+                >
+                  <LayoutGrid className="w-5 h-5 text-[#526B5D]" aria-hidden="true" />
+                  <span>Bosh sahifa</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {bannerMessage && (
+          <div
+            role="status"
+            className={`px-4 lg:px-8 py-3.5 border-b text-base flex items-center justify-between gap-4 ${
+              bannerMessage.type === 'error'
+                ? 'bg-red-50 border-red-200 text-red-900'
+                : 'bg-[#ECFDF3] border-[#BBF7D0] text-[#14532D]'
+            }`}
+          >
+            <span className="font-medium max-w-5xl mx-auto flex-1">{bannerMessage.text}</span>
+            <button
+              type="button"
+              onClick={onDismissBanner}
+              aria-label="Xabarni yopish"
+              className="min-h-[44px] min-w-[44px] flex items-center justify-center hover:bg-black/5 rounded-lg cursor-pointer shrink-0"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
+        )}
+
+        <main className="flex-1 px-4 py-5 sm:px-6 lg:px-8 lg:py-8 max-w-5xl w-full mx-auto">
+          {children}
+        </main>
+      </div>
+    );
+  }
 
   const renderNavSection = (
     title: string,
@@ -152,8 +278,6 @@ export function WorkspaceShell({
 
         <nav aria-label="Rol va intellekt modullari" className="flex-1 p-3 space-y-3 overflow-y-auto">
           {renderNavSection('Rolni tezkor almashtirish', NAV_ROLES)}
-          <div className="h-px bg-[#E7F0EA] mx-2" />
-          {renderNavSection('Taqdimot, ROI va pilot', NAV_STRATEGY)}
           <div className="h-px bg-[#E7F0EA] mx-2" />
           {renderNavSection('AI intellekt va monitoring', NAV_INTELLIGENCE)}
           <div className="h-px bg-[#E7F0EA] mx-2" />
@@ -239,8 +363,6 @@ export function WorkspaceShell({
               </button>
               <div className="h-px bg-[#DCE7E0]" />
               {renderNavSection('Rollar', NAV_ROLES, true)}
-              <div className="h-px bg-[#DCE7E0]" />
-              {renderNavSection('Taqdimot, ROI va pilot', NAV_STRATEGY, true)}
               <div className="h-px bg-[#DCE7E0]" />
               {renderNavSection('AI intellekt va monitoring', NAV_INTELLIGENCE, true)}
               <div className="h-px bg-[#DCE7E0]" />

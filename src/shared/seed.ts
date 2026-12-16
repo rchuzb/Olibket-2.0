@@ -928,7 +928,6 @@ export function createSeedState(sessionId: string, referenceTimeMs = Date.now())
           'Toshkent sintetik DEMO sessiyasi yaratildi (2 mahalla, 4 ko‘cha, 300 xonadon). Haqiqiy mijoz ma’lumotlari yo‘q.',
       },
     ],
-    pilotInterviews: [],
     notifications,
     routes,
     urgentQueue: [],
@@ -1361,7 +1360,6 @@ export function createJizzakhSeedState(
           'Jizzax pilot sintetik DEMO hududi faollashtirildi (2 mahalla, 4 ko‘cha, 180 xonadon). Barcha koordinata va tashkilotlar SINTETIK DEMO bo‘lib, rasmiy hamkorlik da’vo qilinmaydi.',
       },
     ],
-    pilotInterviews: [],
     notifications: [
       {
         id: 'ntf-jzx-01',

@@ -8,11 +8,14 @@ import {
   runRouteComparisonSimulation,
 } from './simulator.ts';
 import { regenerateRecurringObligations } from './compliance.ts';
-import { computeCorporateRoi, computeBusinessModel } from './finance.ts';
 import { computeAnalytics } from './analytics.ts';
+import {
+  computeHouseholdOperationalStatus,
+  resolveHouseholdQuantityCategory,
+} from './householdVolume.ts';
 import { getGeminiOperationalStatus, updateGeminiConfig } from '../../server/gemini.ts';
 
-describe('OlibKet Regression Suite — Critical Fixes, Finance, Jizzakh & AI Reliability', () => {
+describe('OlibKet Regression Suite — Critical Fixes, Jizzakh & AI Reliability', () => {
   it('1. Simulator daily demand snapshot stays consistent before and after approving a 50+ stop route (fixes 104 -> 46 drop)', () => {
     const state = createSeedState('reg-sim-01');
     const params = getDefaultSimulationParams(state);
@@ -106,69 +109,17 @@ describe('OlibKet Regression Suite — Critical Fixes, Finance, Jizzakh & AI Rel
     );
   });
 
-  it('5. Corporate ROI Calculator computes dynamic savings, subscription, net ROI, and TAXMINIY tag', () => {
-    const base = computeCorporateRoi();
-    assert.equal(base.dataTag, 'TAXMINIY');
-    assert.equal(
-      base.conventional.serviceCoveragePercent,
-      base.optimized.serviceCoveragePercent,
-      'ROI comparison must keep identical service coverage'
-    );
-    assert.ok(base.savings.monthlyFuelSavedL > 0);
-    assert.ok(base.savings.monthlyOperationalSavingsUzs > 0);
-    assert.equal(
-      base.savings.monthlySubscriptionUzs,
-      base.input.householdsCount * base.input.monthlySaasPerHouseholdUzs
-    );
-    assert.equal(
-      base.savings.monthlyNetSavingsUzs,
-      base.savings.monthlyOperationalSavingsUzs - base.savings.monthlySubscriptionUzs
-    );
-
-    // Zero optimization assumptions must yield zero savings (proving no hardcoded savings!)
-    const zeroAssump = computeCorporateRoi({
-      assumedTripReductionPercent: 0,
-      assumedDistanceOptimizationPercent: 0,
-    });
-    assert.equal(zeroAssump.savings.monthlyTripsSaved, 0);
-    assert.equal(zeroAssump.savings.monthlyFuelSavedL, 0);
-    assert.equal(zeroAssump.savings.monthlyOperationalSavingsUzs, 0);
-  });
-
-  it('6. Sustainable B2B SaaS Business Model guarantees 0 UZS for households and editable 1,000 UZS hypothesis', () => {
-    const model = computeBusinessModel({
-      subscribedHouseholds: 50000,
-      monthlyPricePerHouseholdUzs: 1000,
-      fixedMonthlyOpExUzs: 28000000,
-      variableCostPerHouseholdUzs: 180,
-      estimatedCustomerSavingsPerHouseholdUzs: 2200,
-    });
-    assert.equal(model.householdAppPriceUzs, 0);
-    assert.equal(model.dataTag, 'PROGNOZ');
-    assert.equal(model.mrrUzs, 50_000_000);
-    assert.equal(model.arrUzs, 600_000_000);
-    assert.equal(model.variableOpExUzs, 9_000_000);
-    assert.equal(model.grossProfitUzs, 41_000_000);
-    assert.equal(model.netOperatingProfitUzs, 13_000_000);
-    assert.equal(model.unitContributionMarginUzs, 820);
-    assert.equal(model.breakEvenHouseholds, Math.ceil(28_000_000 / 820));
-    assert.equal(model.growthScenarios12m.length, 12);
-    assert.ok(model.customerRoiPercent > 0);
-  });
-
-  it('7. Jizzakh Pilot Territory seed is synthetic DEMO with oversized street, zero fabricated interviews, and Toshkent preserved', () => {
+  it('5. Jizzakh Pilot Territory seed is synthetic DEMO with oversized street and Toshkent preserved', () => {
     const tashkent = createSeedStateForTerritory('reg-tsh-07', 'toshkent');
     const jizzax = createJizzakhSeedState('reg-jzx-07');
 
     assert.equal(tashkent.territoryId, 'toshkent');
     assert.equal(tashkent.households.length, 300);
-    assert.equal(tashkent.pilotInterviews.length, 0, 'Zero fabricated pilot interviews in Toshkent');
 
     assert.equal(jizzax.territoryId, 'jizzax');
     assert.equal(jizzax.mahallas.length, 2);
     assert.equal(jizzax.streets.length, 4);
     assert.equal(jizzax.households.length, 180);
-    assert.equal(jizzax.pilotInterviews.length, 0, 'Zero fabricated pilot interviews in Jizzakh');
     assert.ok(jizzax.vehicles.some((v) => v.type === 'Maxsus'));
 
     // Verify oversized street in Jizzakh (> 3,200 kg)
@@ -177,7 +128,7 @@ describe('OlibKet Regression Suite — Critical Fixes, Finance, Jizzakh & AI Rel
     assert.ok(rashidovKg > 3200, `Jizzakh oversized street (${rashidovKg} kg) must exceed 3,200 kg`);
   });
 
-  it('8. Analytics strictly distinguishes driver-reported vs confirmed vs DEMO weights and tracks disputes/audit', () => {
+  it('6. Analytics strictly distinguishes driver-reported vs confirmed vs DEMO weights and tracks disputes/audit', () => {
     const state = createSeedState('reg-prov-08');
     const snap = computeAnalytics(state);
     assert.equal(snap.driverReportedWeightKg, 0);
@@ -187,7 +138,7 @@ describe('OlibKet Regression Suite — Critical Fixes, Finance, Jizzakh & AI Rel
     assert.ok(snap.auditLogCount >= 1);
   });
 
-  it('9. Gemini AI operational status supports configurable supported models and cache toggling', () => {
+  it('7. Gemini AI operational status supports configurable supported models and cache toggling', () => {
     const initial = getGeminiOperationalStatus();
     assert.ok(initial.supportedModels.length >= 2);
     assert.ok(initial.supportedModels.some((m) => m.id === 'gemini-4-hydrogen'));
@@ -202,5 +153,55 @@ describe('OlibKet Regression Suite — Critical Fixes, Finance, Jizzakh & AI Rel
 
     // Restore defaults
     updateGeminiConfig({ activeModel: 'gemini-4-hydrogen', cacheEnabled: true });
+  });
+
+  it('8. Household quantity categories (Kam/O‘rtacha/Ko‘p) map deterministically and support custom config overrides', () => {
+    const kam = resolveHouseholdQuantityCategory('Kam');
+    const ort = resolveHouseholdQuantityCategory('Ortacha');
+    const kop = resolveHouseholdQuantityCategory('Kop');
+    assert.ok(kam.estimatedKg < ort.estimatedKg && ort.estimatedKg < kop.estimatedKg);
+    assert.equal(kam.estimatedKg, 25);
+    assert.equal(ort.estimatedKg, 55);
+    assert.equal(kop.estimatedKg, 95);
+
+    const custom = resolveHouseholdQuantityCategory('Kop', { Kop: 120 });
+    assert.equal(custom.estimatedKg, 120);
+  });
+
+  it('9. Household operational status only shows Mashina yo‘lda for real Jarayonda routes and never fabricates GPS', () => {
+    const state = createSeedState('reg-hh-status-09');
+    const hh = state.households[0];
+    state.requests = state.requests.filter((r) => r.householdId !== hh.id);
+    state.routes = [];
+
+    // Default state: no active request, never says Mashina yo'lda
+    const idle = computeHouseholdOperationalStatus(state, hh);
+    assert.equal(idle.hasActiveRequest, false);
+    assert.equal(idle.activeRoute, null);
+    assert.equal(idle.realGps, null);
+
+    // Pending request: shows So'rov qabul qilindi
+    state.requests.unshift({
+      id: 'req-simple-1',
+      householdId: hh.id,
+      mahallaId: hh.mahallaId,
+      streetId: hh.streetId,
+      estimatedKg: 55,
+      quantityLabel: 'O‘rtacha (3–4 ta paket)',
+      notes: '',
+      status: 'Kutilmoqda',
+      mandatoryDeadline: new Date(Date.now() + 6 * 3600 * 1000).toISOString(),
+      createdAt: new Date().toISOString(),
+      source: 'HAQIQIY',
+    });
+    const pending = computeHouseholdOperationalStatus(state, hh);
+    assert.equal(pending.status, 'SorovQabulQilindi');
+    assert.equal(pending.labelUz, 'So‘rov qabul qilindi');
+
+    // Driver completes pickup: shows Tasdiqlashingiz kutilmoqda
+    state.requests[0].status = 'YigibOlingan';
+    const awaiting = computeHouseholdOperationalStatus(state, hh);
+    assert.equal(awaiting.status, 'TasdiqlashKutilmoqda');
+    assert.equal(awaiting.needsConfirmation, true);
   });
 });

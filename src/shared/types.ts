@@ -12,11 +12,7 @@ export type AppViewId =
   | 'weighbridge'
   | 'enterprise'
   | 'telegram'
-  | 'gov-integration'
-  | 'roi-calculator'
-  | 'business-model'
-  | 'pilot-evidence'
-  | 'hackathon-demo';
+  | 'gov-integration';
 
 export type TerritoryId = 'toshkent' | 'jizzax';
 
@@ -589,16 +585,6 @@ export interface AuditLogEntry {
   newStatus?: string | null;
 }
 
-export interface PilotInterviewRecord {
-  id: string;
-  respondentRole: string;
-  district: string;
-  date: string;
-  keyFindingUz: string;
-  verifiedBy: string;
-  createdAt: string;
-}
-
 export type GeminiOperatingMode =
   | 'GEMINI_FAOL'
   | 'KVOTA_CHEKLANGAN'
@@ -643,7 +629,6 @@ export interface AppState {
   complaints: Complaint[];
   disputes: ServiceDispute[];
   auditLogs: AuditLogEntry[];
-  pilotInterviews: PilotInterviewRecord[];
   notifications: NotificationItem[];
   routes: RoutePlan[];
   urgentQueue: UrgentObligationItem[];

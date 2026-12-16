@@ -121,10 +121,24 @@ export const api = {
   // Household
   createRequest: (payload: {
     householdId: string;
-    estimatedKg: number;
-    quantityLabel: string;
-    notes: string;
-  }) => requestJson<StateEnvelope>('/api/requests', { method: 'POST', body: payload }),
+    estimatedKg?: number;
+    quantityLabel?: string;
+    quantityCategory?: import('../shared/householdVolume').WasteQuantityCategory;
+    notes?: string;
+    preventDuplicate?: boolean;
+  }) => requestStateEnvelope<StateEnvelope>('/api/requests', { method: 'POST', body: payload }),
+
+  updateRequestQuantity: (
+    requestId: string,
+    quantityCategory: import('../shared/householdVolume').WasteQuantityCategory
+  ) =>
+    requestStateEnvelope<StateEnvelope>(
+      `/api/requests/${encodeURIComponent(requestId)}/quantity`,
+      {
+        method: 'PATCH',
+        body: { quantityCategory },
+      }
+    ),
 
   confirmRequest: (requestId: string) =>
     requestJson<StateEnvelope>(`/api/requests/${encodeURIComponent(requestId)}/confirm`, {
@@ -637,15 +651,6 @@ export const api = {
       method: 'PATCH',
       body: payload,
     }),
-
-  // Pilot Field Interview Verification Log
-  addPilotInterview: (payload: {
-    intervieweeRole: string;
-    organizationOrMahalla: string;
-    dateIso?: string;
-    summaryUz: string;
-    verifiedBy?: string;
-  }) => requestStateEnvelope<StateEnvelope>('/api/pilot/interviews', { method: 'POST', body: payload }),
 
   backupDownloadUrl: () => '/api/admin/backup',
 };

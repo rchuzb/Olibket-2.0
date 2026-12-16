@@ -36,6 +36,10 @@ import {
   regenerateRecurringObligations,
 } from './src/shared/compliance.ts';
 import { generateHouseholdQrToken, haversineMeters } from './src/shared/enterprise.ts';
+import {
+  resolveHouseholdQuantityCategory,
+  type WasteQuantityCategory,
+} from './src/shared/householdVolume.ts';
 import type {
   AppState,
   AuditLogEntry,
@@ -195,15 +199,59 @@ async function startServer() {
   app.post('/api/requests', (req, res) => {
     const sid = getOrIssueSessionId(req, res);
     const state = loadOrCreateSession(sid);
-    const { householdId, estimatedKg, quantityLabel, notes } = req.body ?? {};
+    const {
+      householdId,
+      estimatedKg,
+      quantityLabel,
+      quantityCategory,
+      notes,
+      preventDuplicate,
+    } = req.body ?? {};
 
     const household = state.households.find((h) => h.id === householdId);
     if (!household) {
       return res.status(400).json({ error: 'Tanlangan xonadon topilmadi.' });
     }
-    const kg = Number(estimatedKg);
+
+    const validCategories: WasteQuantityCategory[] = ['Kam', 'Ortacha', 'Kop'];
+    const resolvedCategory =
+      typeof quantityCategory === 'string' &&
+      validCategories.includes(quantityCategory as WasteQuantityCategory)
+        ? resolveHouseholdQuantityCategory(quantityCategory as WasteQuantityCategory)
+        : null;
+
+    const kg = resolvedCategory ? resolvedCategory.estimatedKg : Number(estimatedKg);
     if (!Number.isFinite(kg) || kg < 5 || kg > 2000) {
       return res.status(400).json({ error: 'Taxminiy chiqindi vazni 5 kg dan 2 000 kg gacha bo‘lishi kerak.' });
+    }
+    const resolvedLabel = resolvedCategory
+      ? resolvedCategory.quantityLabel
+      : typeof quantityLabel === 'string' && quantityLabel.trim()
+        ? quantityLabel.trim().slice(0, 80)
+        : `${Math.round(kg)} kg`;
+
+    // Prevent duplicate active requests when resident already has an active scheduled/collected request,
+    // or when preventDuplicate is explicitly requested by the simplified one-click citizen flow.
+    const existingActive = state.requests.find(
+      (r) =>
+        r.householdId === household.id &&
+        (r.status === 'Kutilmoqda' ||
+          r.status === 'Rejalashtirilgan' ||
+          r.status === 'YigibOlingan')
+    );
+
+    if (
+      existingActive &&
+      (preventDuplicate === true ||
+        existingActive.status === 'Rejalashtirilgan' ||
+        existingActive.status === 'YigibOlingan')
+    ) {
+      return res.status(409).json({
+        error:
+          existingActive.status === 'YigibOlingan'
+            ? 'Oldingi yig‘im tasdiqlashingizni kutmoqda. Avval «Ha, olib ketildi» yoki «Yo‘q, olib ketilmadi» tugmasini bosing.'
+            : 'Sizda allaqachon faol so‘rov mavjud. Qayta yuborish shart emas.',
+      });
     }
 
     const now = new Date();
@@ -218,7 +266,7 @@ async function startServer() {
     const street = state.streets.find((s) => s.id === household.streetId);
     const cleanNotes = typeof notes === 'string' ? notes.trim().slice(0, 300) : '';
 
-    // Merge duplicate pending requests for the same household cleanly without extending deadline
+    // Merge duplicate pending requests for legacy/voice flows without extending deadline
     const existingPending = state.requests.find(
       (r) => r.householdId === household.id && r.status === 'Kutilmoqda'
     );
@@ -270,10 +318,7 @@ async function startServer() {
       mahallaId: household.mahallaId,
       streetId: household.streetId,
       estimatedKg: Math.round(kg),
-      quantityLabel:
-        typeof quantityLabel === 'string' && quantityLabel.trim()
-          ? quantityLabel.trim().slice(0, 80)
-          : `${Math.round(kg)} kg`,
+      quantityLabel: resolvedLabel,
       notes: cleanNotes,
       status: 'Kutilmoqda' as const,
       mandatoryDeadline: effectiveDeadlineIso,
@@ -289,14 +334,14 @@ async function startServer() {
     pushNotification(state, {
       targetRole: 'dispetcher',
       title: 'Yangi aholi so‘rovi',
-      message: `${street?.name ?? ''}, ${household.houseNumber}-uy (${household.ownerName}) — ${newReq.estimatedKg} kg chiqindi olib ketish so‘rovi yubordi.`,
+      message: `${street?.name ?? ''}, ${household.houseNumber}-uy (${household.ownerName}) — ${newReq.quantityLabel} (${newReq.estimatedKg} kg) chiqindi olib ketish so‘rovi yubordi.`,
       relatedId: newReq.id,
     });
     pushNotification(state, {
       targetRole: 'aholi',
       householdId: household.id,
       title: 'So‘rovingiz qabul qilindi',
-      message: `${newReq.estimatedKg} kg chiqindi olib ketish so‘rovingiz AI dispetcher navbatiga kiritildi.`,
+      message: 'So‘rovingiz dispetcherga yetkazildi. Mashina biriktirilgach xabar beramiz.',
       relatedId: newReq.id,
     });
     appendAuditLog(state, {
@@ -305,11 +350,61 @@ async function startServer() {
       entityType: 'sorov',
       entityId: newReq.id,
       newStatus: 'Kutilmoqda',
-      summaryUz: `${household.code} (${household.ownerName}) — ${newReq.estimatedKg} kg so‘rov yaratdi.`,
+      summaryUz: `${household.code} (${household.ownerName}) — ${newReq.quantityLabel} (${newReq.estimatedKg} kg) so‘rov yaratdi.`,
     });
 
     const saved = saveSession(state);
     res.status(201).json({ request: newReq, merged: false, ...buildPayload(saved) });
+  });
+
+  app.patch('/api/requests/:id/quantity', (req, res) => {
+    const sid = getOrIssueSessionId(req, res);
+    const state = loadOrCreateSession(sid);
+    const target = state.requests.find((r) => r.id === req.params.id);
+    if (!target) {
+      return res.status(404).json({ error: 'So‘rov topilmadi.' });
+    }
+    if (target.status !== 'Kutilmoqda') {
+      return res.status(400).json({
+        error: 'Faqat kutilayotgan so‘rov hajmini o‘zgartirish mumkin.',
+      });
+    }
+
+    const { quantityCategory } = req.body ?? {};
+    const validCategories: WasteQuantityCategory[] = ['Kam', 'Ortacha', 'Kop'];
+    if (
+      typeof quantityCategory !== 'string' ||
+      !validCategories.includes(quantityCategory as WasteQuantityCategory)
+    ) {
+      return res.status(400).json({ error: 'Chiqindi hajmini (Kam, O‘rtacha yoki Ko‘p) tanlang.' });
+    }
+
+    const resolved = resolveHouseholdQuantityCategory(quantityCategory as WasteQuantityCategory);
+    const prevLabel = target.quantityLabel;
+    target.estimatedKg = resolved.estimatedKg;
+    target.quantityLabel = resolved.quantityLabel;
+
+    const hh = state.households.find((h) => h.id === target.householdId);
+    const street = state.streets.find((s) => s.id === target.streetId);
+
+    pushNotification(state, {
+      targetRole: 'dispetcher',
+      title: 'Chiqindi hajmi aniqlashtirildi',
+      message: `${street?.name ?? ''}, ${hh?.houseNumber ?? ''}-uy (${hh?.ownerName ?? ''}): ${resolved.quantityLabel} (${resolved.estimatedKg} kg).`,
+      relatedId: target.id,
+    });
+    appendAuditLog(state, {
+      actorRole: 'aholi',
+      action: 'REQUEST_QUANTITY_UPDATED',
+      entityType: 'sorov',
+      entityId: target.id,
+      previousStatus: prevLabel,
+      newStatus: resolved.quantityLabel,
+      summaryUz: `${hh?.code ?? target.householdId} chiqindi hajmini "${resolved.quantityLabel}" (${resolved.estimatedKg} kg) ga o‘zgartirdi.`,
+    });
+
+    const saved = saveSession(state);
+    res.json({ request: target, ...buildPayload(saved) });
   });
 
   app.post('/api/requests/:id/confirm', (req, res) => {
@@ -3271,52 +3366,7 @@ async function startServer() {
     res.json({ dispute, ...buildPayload(saveSession(state)) });
   });
 
-  // 22. Verified Pilot Field Interview Logging (Zero Pre-Fabricated Entries)
-  app.post('/api/pilot/interviews', (req, res) => {
-    const sid = getOrIssueSessionId(req, res);
-    const state = loadOrCreateSession(sid);
-    const body = req.body ?? {};
-    const respondentRole = body.respondentRole ?? body.intervieweeRole;
-    const district = body.district ?? body.organizationOrMahalla;
-    const date = body.date ?? body.dateIso;
-    const keyFindingUz = body.keyFindingUz ?? body.summaryUz;
-    const verifiedBy = body.verifiedBy;
-
-    if (typeof respondentRole !== 'string' || respondentRole.trim().length < 2) {
-      return res.status(400).json({ error: 'Suhbatdosh rolini kiriting.' });
-    }
-    if (typeof district !== 'string' || district.trim().length < 2) {
-      return res.status(400).json({ error: 'Tashkilot yoki mahalla nomini kiriting.' });
-    }
-    if (typeof keyFindingUz !== 'string' || keyFindingUz.trim().length < 10) {
-      return res.status(400).json({ error: 'Suhbat xulosasi kamida 10 ta belgidan iborat bo‘lishi kerak.' });
-    }
-
-    const record = {
-      id: `int-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
-      respondentRole: respondentRole.trim().slice(0, 80),
-      district: district.trim().slice(0, 120),
-      date: typeof date === 'string' && date.trim() ? date.trim().slice(0, 20) : new Date().toISOString().slice(0, 10),
-      keyFindingUz: keyFindingUz.trim().slice(0, 500),
-      verifiedBy: typeof verifiedBy === 'string' && verifiedBy.trim() ? verifiedBy.trim().slice(0, 80) : 'Pilot jamoasi',
-      createdAt: new Date().toISOString(),
-    };
-
-    if (!Array.isArray(state.pilotInterviews)) state.pilotInterviews = [];
-    state.pilotInterviews.unshift(record);
-
-    appendAuditLog(state, {
-      actorRole: 'admin',
-      action: 'PILOT_INTERVIEW_RECORDED',
-      entityType: 'tizim',
-      entityId: record.id,
-      summaryUz: `Tasdiqlangan pilot suhbati kiritildi: ${record.respondentRole} (${record.district}) — ${record.verifiedBy}.`,
-    });
-
-    res.status(201).json({ record, ...buildPayload(saveSession(state)) });
-  });
-
-  // 23. Admin Backup & Recovery Snapshot Export
+  // 22. Admin Backup & Recovery Snapshot Export
   app.get('/api/admin/backup', (req, res) => {
     const sid = getOrIssueSessionId(req, res);
     const state = loadOrCreateSession(sid);

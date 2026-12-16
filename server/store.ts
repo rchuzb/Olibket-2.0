@@ -168,7 +168,6 @@ function hydrateLegacyState(parsed: AppState): AppState {
     weighbridgeTickets: Array.isArray(parsed.weighbridgeTickets) ? parsed.weighbridgeTickets : [],
     disputes: Array.isArray(parsed.disputes) ? parsed.disputes : [],
     auditLogs: Array.isArray(parsed.auditLogs) ? parsed.auditLogs : [],
-    pilotInterviews: Array.isArray(parsed.pilotInterviews) ? parsed.pilotInterviews : [],
     urgentQueue: Array.isArray(parsed.urgentQueue) ? parsed.urgentQueue : [],
     copilotHistory: Array.isArray(parsed.copilotHistory) ? parsed.copilotHistory : [],
     processedIdempotencyKeys:

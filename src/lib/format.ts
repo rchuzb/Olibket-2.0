@@ -71,10 +71,6 @@ export const VIEW_LABELS: Record<AppViewId, string> = {
   enterprise: 'Korxona boshqaruvi (SaaS)',
   telegram: 'Telegram Mini App',
   'gov-integration': 'Davlat tizimlari integratsiyasi',
-  'roi-calculator': 'Korxona uchun iqtisodiy samaradorlik',
-  'business-model': 'Biznes modeli',
-  'pilot-evidence': 'Pilot va gipoteza natijalari',
-  'hackathon-demo': 'Xakaton demo',
 };
 
 export const MAINTENANCE_TYPE_LABELS: Record<MaintenanceRecordType, string> = {

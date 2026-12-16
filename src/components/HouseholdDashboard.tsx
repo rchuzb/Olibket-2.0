@@ -1,20 +1,30 @@
 import { useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import QRCode from 'qrcode';
 import {
-  Bell,
+  ArrowLeft,
   Calendar,
   Camera,
+  Check,
   CheckCircle2,
-  MessageSquareWarning,
+  ChevronDown,
+  ChevronRight,
+  ChevronUp,
+  Clock,
+  History,
+  MapPin,
+  MessageSquare,
   Mic,
   MicOff,
   PackagePlus,
   QrCode,
   Send,
+  Truck,
   Upload,
+  X,
 } from 'lucide-react';
 import type {
   AppState,
+  CollectionRequest,
   SpecialWasteType,
   WasteClassificationResult,
   WasteImageCategory,
@@ -25,18 +35,20 @@ import {
   getEffectiveIntervalDays,
   SERVICE_CATEGORY_LABELS,
 } from '../shared/compliance';
+import {
+  HOUSEHOLD_QUANTITY_OPTIONS,
+  computeHouseholdOperationalStatus,
+  inferQuantityCategoryFromKg,
+  type WasteQuantityCategory,
+} from '../shared/householdVolume';
 import { api, type StateEnvelope } from '../lib/api';
 import {
   COMPLAINT_STATUS_LABELS,
-  DATA_SOURCE_LABELS,
   DISPUTE_STATUS_LABELS,
-  REQUEST_STATUS_LABELS,
   SPECIAL_STATUS_LABELS,
   WASTE_IMAGE_CATEGORY_LABELS,
   formatDateTime,
-  formatKg,
   formatUzs,
-  statusTone,
 } from '../lib/format';
 
 interface HouseholdDashboardProps {
@@ -44,6 +56,8 @@ interface HouseholdDashboardProps {
   onSync: (env: StateEnvelope, message?: string) => void;
   onError: (msg: string) => void;
 }
+
+type SecondaryScreen = 'home' | 'truck' | 'special' | 'history' | 'appeal';
 
 interface VoiceDraft {
   transcriptUz: string;
@@ -57,41 +71,122 @@ interface VoiceDraft {
   warningUz?: string;
 }
 
-const QUANTITY_PRESETS = [
-  { label: '1–2 qop (35 kg)', kg: 35 },
-  { label: '3–4 qop (65 kg)', kg: 65 },
-  { label: 'Katta hajm (95 kg)', kg: 95 },
-  { label: 'Hovli tozalash (140 kg)', kg: 140 },
+const SPECIAL_SIZE_PRESETS = [
+  { id: 'kichik', label: 'Kichik yuk', hint: 'Bir necha qop yoki mayda buyum', kg: 350 },
+  { id: 'ortacha', label: 'O‘rtacha yuk', hint: 'Eski mebel yoki ta’mir qoldiqlari', kg: 900 },
+  { id: 'katta', label: 'Katta yuk', hint: 'Katta ta’mir yoki to‘liq yuk mashinasi', kg: 1800 },
 ];
 
+const APPEAL_QUICK_REASONS = [
+  'Mashina kelmadi',
+  'Grafikdan kechikdi',
+  'To‘liq olib ketilmadi',
+  'Boshqa savol',
+];
+
+const UZ_MONTHS = [
+  'yanvar',
+  'fevral',
+  'mart',
+  'aprel',
+  'may',
+  'iyun',
+  'iyul',
+  'avgust',
+  'sentabr',
+  'oktabr',
+  'noyabr',
+  'dekabr',
+];
+
+function formatFriendlyScheduleDate(isoDate?: string): string {
+  if (!isoDate) return 'Jadval bo‘yicha';
+  const parsed = new Date(isoDate.length === 10 ? `${isoDate}T12:00:00` : isoDate);
+  if (Number.isNaN(parsed.getTime())) return isoDate;
+  const now = new Date();
+  const todayStr = now.toISOString().slice(0, 10);
+  const tomorrow = new Date(now.getTime() + 24 * 3600 * 1000);
+  const tomorrowStr = tomorrow.toISOString().slice(0, 10);
+  const targetStr = parsed.toISOString().slice(0, 10);
+
+  if (targetStr === todayStr) return 'Bugun';
+  if (targetStr === tomorrowStr) return 'Ertaga';
+  return `${parsed.getDate()}-${UZ_MONTHS[parsed.getMonth()]}`;
+}
+
+function getSimpleRequestStatusUz(
+  req: CollectionRequest,
+  state: AppState
+): { label: string; toneClass: string } {
+  if (req.status === 'Tasdiqlangan') {
+    return { label: 'Chiqindi olib ketildi', toneClass: 'text-[#15803D]' };
+  }
+  if (req.status === 'YigibOlingan') {
+    return { label: 'Tasdiqlashingiz kutilmoqda', toneClass: 'text-amber-700' };
+  }
+  if (req.status === 'BekorQilingan') {
+    return { label: 'Bekor qilingan', toneClass: 'text-[#526B5D]' };
+  }
+  const onLiveRoute =
+    req.assignedRouteId &&
+    state.routes.some(
+      (rt) => rt.id === req.assignedRouteId && rt.status === 'Jarayonda'
+    );
+  if (onLiveRoute) {
+    return { label: 'Mashina yo‘lda', toneClass: 'text-[#15803D]' };
+  }
+  return { label: 'So‘rov qabul qilindi', toneClass: 'text-[#14532D]' };
+}
+
+function pickDefaultHousehold(state: AppState) {
+  const activeHhIds = new Set(
+    state.requests
+      .filter(
+        (r) =>
+          r.status === 'Kutilmoqda' ||
+          r.status === 'Rejalashtirilgan' ||
+          r.status === 'YigibOlingan'
+      )
+      .map((r) => r.householdId)
+  );
+  return state.households.find((h) => !activeHhIds.has(h.id)) ?? state.households[0];
+}
+
 export function HouseholdDashboard({ state, onSync, onError }: HouseholdDashboardProps) {
-  const [selectedStreetId, setSelectedStreetId] = useState<string>(state.streets[0]?.id ?? '');
-  const [selectedHouseholdId, setSelectedHouseholdId] = useState<string>('hh-str-bunyodkor-001');
-  const [activeTab, setActiveTab] = useState<
-    'requests' | 'ai-tools' | 'qr' | 'special' | 'complaints'
-  >('requests');
+  const initialHh = pickDefaultHousehold(state);
+  const [selectedStreetId, setSelectedStreetId] = useState<string>(
+    initialHh?.streetId ?? state.streets[0]?.id ?? ''
+  );
+  const [selectedHouseholdId, setSelectedHouseholdId] = useState<string>(
+    initialHh?.id ?? state.households[0]?.id ?? 'hh-str-bunyodkor-001'
+  );
+  const [screen, setScreen] = useState<SecondaryScreen>('home');
+  const [advancedOpen, setAdvancedOpen] = useState(false);
 
-  // Request form
-  const [quantityLabel, setQuantityLabel] = useState(QUANTITY_PRESETS[1].label);
-  const [estimatedKg, setEstimatedKg] = useState<number>(65);
-  const [notes, setNotes] = useState('');
-  const [submittingReq, setSubmittingReq] = useState(false);
+  // One-click request & optional quantity category selection
+  const [submittingReady, setSubmittingReady] = useState(false);
+  const [updatingQty, setUpdatingQty] = useState(false);
+  const [confirmBusyId, setConfirmBusyId] = useState<string | null>(null);
 
-  // Special waste form
+  // Simple "Yo‘q, olib ketilmadi" follow-up
+  const [showNotCollectedBox, setShowNotCollectedBox] = useState(false);
+  const [notCollectedReason, setNotCollectedReason] = useState(
+    'Chiqindi darvoza oldida qolgan, olib ketilmadi'
+  );
+
+  // Secondary: Maxsus chiqindi
   const [specialType, setSpecialType] = useState<SpecialWasteType>('Qurilish');
-  const [specialKg, setSpecialKg] = useState<number>(950);
+  const [specialSizeId, setSpecialSizeId] = useState<string>('ortacha');
   const [specialDesc, setSpecialDesc] = useState('');
   const [submittingSpecial, setSubmittingSpecial] = useState(false);
 
-  // Complaint form
-  const [complaintCategory, setComplaintCategory] = useState('Grafikdan kechikish');
-  const [complaintDesc, setComplaintDesc] = useState('');
-  const [submittingComplaint, setSubmittingComplaint] = useState(false);
+  // Secondary: Murojaat yuborish
+  const [appealCategory, setAppealCategory] = useState(APPEAL_QUICK_REASONS[0]);
+  const [appealText, setAppealText] = useState('');
+  const [submittingAppeal, setSubmittingAppeal] = useState(false);
 
-  // QR code data URL
+  // Advanced expandable: QR, AI photo, Voice assistant
   const [qrDataUrl, setQrDataUrl] = useState<string>('');
-
-  // AI Waste Image Classification state
   const [photoPreviewUrl, setPhotoPreviewUrl] = useState<string | null>(null);
   const [photoBase64, setPhotoBase64] = useState<string | null>(null);
   const [photoMimeType, setPhotoMimeType] = useState<string>('image/jpeg');
@@ -99,7 +194,6 @@ export function HouseholdDashboard({ state, onSync, onError }: HouseholdDashboar
   const [classification, setClassification] = useState<WasteClassificationResult | null>(null);
   const [correctedCategory, setCorrectedCategory] = useState<WasteImageCategory>('Maishiy');
 
-  // Uzbek Voice Assistant state
   const [voiceText, setVoiceText] = useState('');
   const [isListening, setIsListening] = useState(false);
   const [parsingVoice, setParsingVoice] = useState(false);
@@ -107,18 +201,18 @@ export function HouseholdDashboard({ state, onSync, onError }: HouseholdDashboar
   const [submittingDraft, setSubmittingDraft] = useState(false);
   const recognitionRef = useRef<{ stop: () => void } | null>(null);
 
-  const [busyId, setBusyId] = useState<string | null>(null);
-  const [disputeTargetReqId, setDisputeTargetReqId] = useState<string | null>(null);
-  const [disputeReason, setDisputeReason] = useState('');
-
-  // Keep selectedStreetId in sync when switching territory (e.g., Toshkent <-> Jizzax)
+  // Keep selectedStreetId / selectedHouseholdId in sync when switching territory
   useEffect(() => {
     if (!state.streets.some((s) => s.id === selectedStreetId) && state.streets[0]) {
-      setSelectedStreetId(state.streets[0].id);
-      const firstHh = state.households.find((h) => h.streetId === state.streets[0].id);
-      if (firstHh) setSelectedHouseholdId(firstHh.id);
+      const nextHh = pickDefaultHousehold(state);
+      if (nextHh) {
+        setSelectedStreetId(nextHh.streetId);
+        setSelectedHouseholdId(nextHh.id);
+      } else {
+        setSelectedStreetId(state.streets[0].id);
+      }
     }
-  }, [state.streets, state.households, selectedStreetId]);
+  }, [state, selectedStreetId]);
 
   const streetHouseholds = useMemo(
     () => state.households.filter((h) => h.streetId === selectedStreetId),
@@ -133,12 +227,14 @@ export function HouseholdDashboard({ state, onSync, onError }: HouseholdDashboar
   const mahalla = state.mahallas.find((m) => m.id === household?.mahallaId);
   const street = state.streets.find((s) => s.id === household?.streetId);
 
-  // Generate real scannable QR code for the selected household's non-sensitive token
+  const opStatus = useMemo(() => {
+    if (!household) return null;
+    return computeHouseholdOperationalStatus(state, household);
+  }, [state, household]);
+
+  // Generate QR code only when advanced drawer is expanded (saves unnecessary work on initial citizen render)
   useEffect(() => {
-    if (!household?.qrToken) {
-      setQrDataUrl('');
-      return;
-    }
+    if (!advancedOpen || !household?.qrToken) return;
     let cancelled = false;
     QRCode.toDataURL(household.qrToken, {
       width: 180,
@@ -154,12 +250,14 @@ export function HouseholdDashboard({ state, onSync, onError }: HouseholdDashboar
     return () => {
       cancelled = true;
     };
-  }, [household?.qrToken]);
+  }, [advancedOpen, household?.qrToken]);
 
   const legalInfo = useMemo(() => {
     if (!household) return null;
-    const category = household.serviceCategory ?? mahalla?.defaultServiceCategory ?? 'shahar_xonadon';
-    const localInterval = household.localScheduleIntervalDays ?? mahalla?.localScheduleIntervalDays ?? null;
+    const category =
+      household.serviceCategory ?? mahalla?.defaultServiceCategory ?? 'shahar_xonadon';
+    const localInterval =
+      household.localScheduleIntervalDays ?? mahalla?.localScheduleIntervalDays ?? null;
     const intervalInfo = getEffectiveIntervalDays(
       category,
       localInterval,
@@ -176,7 +274,6 @@ export function HouseholdDashboard({ state, onSync, onError }: HouseholdDashboar
       category,
       ...intervalInfo,
       effectiveDeadlineIso,
-      hoursRemaining,
       countdownText: formatDeadlineCountdownUz(hoursRemaining),
       isOverdue: hoursRemaining < 0,
     };
@@ -215,72 +312,85 @@ export function HouseholdDashboard({ state, onSync, onError }: HouseholdDashboar
     [state.disputes, household?.id]
   );
 
-  const handleOpenDispute = async (reqId: string) => {
-    if (!household || disputeReason.trim().length < 5) {
-      onError('E’tiroz sababini kamida 5 ta belgi bilan kiriting.');
-      return;
-    }
-    setBusyId(reqId);
-    try {
-      const env = await api.createDispute({
-        householdId: household.id,
-        requestId: reqId,
-        reason: disputeReason.trim(),
-      });
-      setDisputeTargetReqId(null);
-      setDisputeReason('');
-      onSync(env, 'Xizmat e’tirozingiz (nizo) dispetcherga yuborildi.');
-    } catch (err) {
-      onError(err instanceof Error ? err.message : 'E’tiroz yuborishda xatolik');
-    } finally {
-      setBusyId(null);
-    }
-  };
-
-  const handleStreetChange = (streetId: string) => {
-    setSelectedStreetId(streetId);
-    const first = state.households.find((h) => h.streetId === streetId);
-    if (first) setSelectedHouseholdId(first.id);
-  };
-
-  const handleSubmitRequest = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!household) return;
-    setSubmittingReq(true);
+  // One-click "Chiqindim tayyor" handler
+  const handleOneClickReady = async () => {
+    if (!household || submittingReady || opStatus?.hasActiveRequest) return;
+    setSubmittingReady(true);
     try {
       const env = await api.createRequest({
         householdId: household.id,
-        estimatedKg,
-        quantityLabel,
-        notes,
+        quantityCategory: 'Ortacha',
+        notes: '',
+        preventDuplicate: true,
       });
-      setNotes('');
-      onSync(
-        env,
-        `Chiqindi olib ketish so‘rovi (${estimatedKg} kg) yuborildi va AI dispetcherga uzatildi.`
-      );
+      onSync(env, 'So‘rovingiz qabul qilindi! Xohlasangiz, chiqindi hajmini tanlang.');
     } catch (err) {
-      onError(err instanceof Error ? err.message : 'So‘rov yuborishda xatolik');
+      onError(err instanceof Error ? err.message : 'So‘rov yuborishda xatolik yuz berdi.');
     } finally {
-      setSubmittingReq(false);
+      setSubmittingReady(false);
     }
   };
 
-  const handleConfirmCollection = async (requestId: string) => {
-    setBusyId(requestId);
+  // Optional 1-tap quantity category update ("Kam", "O‘rtacha", "Ko‘p")
+  const handleSelectQuantityCategory = async (category: WasteQuantityCategory) => {
+    const activeReq = opStatus?.activeRequest;
+    if (!activeReq || activeReq.status !== 'Kutilmoqda' || updatingQty) return;
+    setUpdatingQty(true);
+    try {
+      const env = await api.updateRequestQuantity(activeReq.id, category);
+      const chosen = HOUSEHOLD_QUANTITY_OPTIONS.find((o) => o.id === category);
+      onSync(env, `Chiqindi hajmi «${chosen?.labelUz ?? category}» deb saqlandi.`);
+    } catch (err) {
+      onError(err instanceof Error ? err.message : 'Hajmni saqlashda xatolik yuz berdi.');
+    } finally {
+      setUpdatingQty(false);
+    }
+  };
+
+  // "Ha, olib ketildi"
+  const handleConfirmYes = async (requestId: string) => {
+    setConfirmBusyId(requestId);
     try {
       const env = await api.confirmRequest(requestId);
-      onSync(env, 'Chiqindi olib ketilgani tasdiqlandi. Administrator hisobotlari yangilandi.');
+      setShowNotCollectedBox(false);
+      onSync(env, 'Rahmat! Chiqindi olib ketilgani tasdiqlandi.');
     } catch (err) {
-      onError(err instanceof Error ? err.message : 'Tasdiqlashda xatolik');
+      onError(err instanceof Error ? err.message : 'Tasdiqlashda xatolik yuz berdi.');
     } finally {
-      setBusyId(null);
+      setConfirmBusyId(null);
     }
   };
 
+  // "Yo‘q, olib ketilmadi"
+  const handleConfirmNoSubmit = async (requestId: string) => {
+    if (!household) return;
+    const reason = notCollectedReason.trim();
+    if (reason.length < 5) {
+      onError('Iltimos, qisqacha sababni yozing.');
+      return;
+    }
+    setConfirmBusyId(requestId);
+    try {
+      const env = await api.createDispute({
+        householdId: household.id,
+        requestId,
+        reason,
+      });
+      setShowNotCollectedBox(false);
+      onSync(env, 'Xabaringiz dispetcherga yuborildi. Tez orada tekshirilib qayta xizmat ko‘rsatiladi.');
+    } catch (err) {
+      onError(err instanceof Error ? err.message : 'Xabar yuborishda xatolik yuz berdi.');
+    } finally {
+      setConfirmBusyId(null);
+    }
+  };
+
+  // Secondary: Special waste
   const handleSubmitSpecial = async (e: FormEvent) => {
     e.preventDefault();
     if (!household || !mahalla || !street) return;
+    const preset =
+      SPECIAL_SIZE_PRESETS.find((p) => p.id === specialSizeId) ?? SPECIAL_SIZE_PRESETS[1];
     setSubmittingSpecial(true);
     try {
       const env = await api.createSpecialOrder({
@@ -290,77 +400,74 @@ export function HouseholdDashboard({ state, onSync, onError }: HouseholdDashboar
         address: `${mahalla.name}, ${street.name}, ${household.houseNumber}-uy`,
         mahallaId: mahalla.id,
         wasteType: specialType,
-        description: specialDesc,
-        estimatedKg: specialKg,
+        description:
+          specialDesc.trim() || `${preset.label} (${preset.hint})`,
+        estimatedKg: preset.kg,
       });
       setSpecialDesc('');
-      onSync(
-        env,
-        'Maxsus chiqindi buyurtmasi yuborildi. Narx taklifi dispetcher tomonidan tayyorlanadi.'
-      );
+      onSync(env, 'Maxsus chiqindi so‘rovingiz yuborildi. Narx taklifi tez orada ko‘rinadi.');
     } catch (err) {
-      onError(err instanceof Error ? err.message : 'Buyurtma yuborishda xatolik');
+      onError(err instanceof Error ? err.message : 'Buyurtma yuborishda xatolik yuz berdi.');
     } finally {
       setSubmittingSpecial(false);
     }
   };
 
   const handleAcceptSpecialQuote = async (orderId: string) => {
-    setBusyId(orderId);
+    setConfirmBusyId(orderId);
     try {
       const env = await api.acceptSpecialOrder(orderId);
-      onSync(env, 'Narx taklifi qabul qilindi. Dispetcher mos maxsus texnikani tayinlaydi.');
+      onSync(env, 'Narx qabul qilindi. Maxsus mashina biriktiriladi.');
     } catch (err) {
-      onError(err instanceof Error ? err.message : 'Qabul qilishda xatolik');
+      onError(err instanceof Error ? err.message : 'Qabul qilishda xatolik.');
     } finally {
-      setBusyId(null);
+      setConfirmBusyId(null);
     }
   };
 
   const handleConfirmSpecialOrder = async (orderId: string) => {
-    setBusyId(orderId);
+    setConfirmBusyId(orderId);
     try {
       const env = await api.confirmSpecialOrder(orderId);
-      onSync(
-        env,
-        'Maxsus chiqindi yig‘imi mijoz tomonidan tasdiqlandi va analitikada qayd etildi.'
-      );
+      onSync(env, 'Rahmat! Maxsus chiqindi olib ketilgani tasdiqlandi.');
     } catch (err) {
-      onError(err instanceof Error ? err.message : 'Tasdiqlashda xatolik');
+      onError(err instanceof Error ? err.message : 'Tasdiqlashda xatolik.');
     } finally {
-      setBusyId(null);
+      setConfirmBusyId(null);
     }
   };
 
-  const handleSubmitComplaint = async (e: FormEvent) => {
+  // Secondary: Appeal / complaint
+  const handleSubmitAppeal = async (e: FormEvent) => {
     e.preventDefault();
     if (!household) return;
-    setSubmittingComplaint(true);
+    const desc = appealText.trim() || appealCategory;
+    setSubmittingAppeal(true);
     try {
       const env = await api.createComplaint({
         householdId: household.id,
-        category: complaintCategory,
-        description: complaintDesc,
+        category: appealCategory,
+        description: desc,
       });
-      setComplaintDesc('');
-      onSync(env, 'Shikoyatingiz ro‘yxatga olindi va administratorga yuborildi.');
+      setAppealText('');
+      onSync(env, 'Murojaatingiz qabul qilindi va mas’ullarga yuborildi.');
     } catch (err) {
-      onError(err instanceof Error ? err.message : 'Shikoyat yuborishda xatolik');
+      onError(err instanceof Error ? err.message : 'Murojaat yuborishda xatolik.');
     } finally {
-      setSubmittingComplaint(false);
+      setSubmittingAppeal(false);
     }
   };
 
-  // AI Photo Upload & Classification
+  // Advanced: AI Photo Classification
   const handlePhotoFileChange = (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
     if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type)) {
-      onError('Faqat JPEG, PNG yoki WebP formatdagi rasmlarni yuklash mumkin.');
+      onError('Faqat JPEG, PNG yoki WebP rasm yuklang.');
       return;
     }
     if (file.size > 4 * 1024 * 1024) {
-      onError('Fotosurat hajmi 4 MB dan oshmasligi kerak.');
+      onError('Rasm hajmi 4 MB dan oshmasligi kerak.');
       return;
     }
     const reader = new FileReader();
@@ -385,7 +492,7 @@ export function HouseholdDashboard({ state, onSync, onError }: HouseholdDashboar
       setClassification(res.classification);
       setCorrectedCategory(res.classification.category);
     } catch (err) {
-      onError(err instanceof Error ? err.message : 'Suratni tasniflashda xatolik');
+      onError(err instanceof Error ? err.message : 'Suratni tahlil qilishda xatolik.');
     } finally {
       setClassifyingPhoto(false);
     }
@@ -395,22 +502,18 @@ export function HouseholdDashboard({ state, onSync, onError }: HouseholdDashboar
     if (correctedCategory === 'Qurilish' || correctedCategory === 'YirikGabarit') {
       setSpecialType(correctedCategory);
       setSpecialDesc(
-        `AI foto tasniflash (${WASTE_IMAGE_CATEGORY_LABELS[correctedCategory]}): ${
-          classification?.reasoningUz ?? 'Maxsus texnika talab etiladi.'
+        `${WASTE_IMAGE_CATEGORY_LABELS[correctedCategory]}: ${
+          classification?.reasoningUz ?? 'Maxsus mashina kerak.'
         }`
       );
-      setActiveTab('special');
+      setScreen('special');
     } else {
-      setNotes(
-        `AI foto tasniflash (${WASTE_IMAGE_CATEGORY_LABELS[correctedCategory]}): ${
-          classification?.reasoningUz ?? ''
-        }`
-      );
-      setActiveTab('requests');
+      setScreen('home');
+      void handleOneClickReady();
     }
   };
 
-  // Uzbek Voice Assistant: Web Speech API + Audio Upload + Text Fallback
+  // Advanced: Voice Assistant
   const toggleSpeechRecognition = () => {
     if (isListening) {
       recognitionRef.current?.stop();
@@ -441,9 +544,7 @@ export function HouseholdDashboard({ state, onSync, onError }: HouseholdDashboar
     };
     const SpeechRec = win.SpeechRecognition || win.webkitSpeechRecognition;
     if (!SpeechRec) {
-      onError(
-        'Ushbu brauzerda ovozli yozib olish qo‘llab-quvvatlanmaydi. Audio fayl yuklang yoki matn kiriting.'
-      );
+      onError('Brauzer mikrofonni qo‘llab-quvvatlamaydi. Matn yozing yoki ovoz fayli yuklang.');
       return;
     }
     try {
@@ -457,18 +558,14 @@ export function HouseholdDashboard({ state, onSync, onError }: HouseholdDashboar
           setVoiceText((prev) => (prev ? `${prev} ${transcript}` : transcript));
         }
       };
-      rec.onerror = () => {
-        setIsListening(false);
-      };
-      rec.onend = () => {
-        setIsListening(false);
-      };
+      rec.onerror = () => setIsListening(false);
+      rec.onend = () => setIsListening(false);
       recognitionRef.current = rec;
       setIsListening(true);
       rec.start();
     } catch {
       setIsListening(false);
-      onError('Mikrofonga kirishda xatolik yuz berdi. Matn yoki audio fayl orqali davom eting.');
+      onError('Mikrofonga ulanib bo‘lmadi.');
     }
   };
 
@@ -476,7 +573,7 @@ export function HouseholdDashboard({ state, onSync, onError }: HouseholdDashboar
     const file = e.target.files?.[0];
     if (!file) return;
     if (file.size > 4 * 1024 * 1024) {
-      onError('Audio fayl hajmi 4 MB dan oshmasligi kerak.');
+      onError('Ovoz fayli 4 MB dan kichik bo‘lishi kerak.');
       return;
     }
     const reader = new FileReader();
@@ -491,7 +588,7 @@ export function HouseholdDashboard({ state, onSync, onError }: HouseholdDashboar
         setVoiceText(res.draft.transcriptUz);
         setVoiceDraft(res.draft);
       } catch (err) {
-        onError(err instanceof Error ? err.message : 'Audioni tahlil qilishda xatolik');
+        onError(err instanceof Error ? err.message : 'Ovozni tahlil qilishda xatolik.');
       } finally {
         setParsingVoice(false);
       }
@@ -501,7 +598,7 @@ export function HouseholdDashboard({ state, onSync, onError }: HouseholdDashboar
 
   const handleParseVoiceText = async () => {
     if (voiceText.trim().length < 3) {
-      onError('Tahlil qilish uchun kamida 3 ta belgidan iborat o‘zbekcha matn kiriting.');
+      onError('Kamida 3 ta harfdan iborat matn kiriting.');
       return;
     }
     setParsingVoice(true);
@@ -509,7 +606,7 @@ export function HouseholdDashboard({ state, onSync, onError }: HouseholdDashboar
       const res = await api.parseVoiceRequest({ transcriptText: voiceText.trim() });
       setVoiceDraft(res.draft);
     } catch (err) {
-      onError(err instanceof Error ? err.message : 'Ovozli buyruqni tahlil qilishda xatolik');
+      onError(err instanceof Error ? err.message : 'Matnni tahlil qilishda xatolik.');
     } finally {
       setParsingVoice(false);
     }
@@ -532,983 +629,1070 @@ export function HouseholdDashboard({ state, onSync, onError }: HouseholdDashboar
         });
         setVoiceDraft(null);
         setVoiceText('');
-        onSync(env, 'Ovozli yordamchi orqali maxsus chiqindi buyurtmasi tasdiqlanib yuborildi.');
+        onSync(env, 'Maxsus chiqindi so‘rovingiz yuborildi.');
       } else if (voiceDraft.intent === 'shikoyat') {
         const env = await api.createComplaint({
           householdId: household.id,
-          category: voiceDraft.complaintCategory || 'Grafikdan kechikish',
+          category: voiceDraft.complaintCategory || 'Grafikdan kechikdi',
           description: voiceDraft.notesUz || voiceDraft.transcriptUz,
         });
         setVoiceDraft(null);
         setVoiceText('');
-        onSync(env, 'Ovozli yordamchi orqali shikoyatingiz tasdiqlanib ro‘yxatga olindi.');
+        onSync(env, 'Murojaatingiz qabul qilindi.');
       } else {
-        const kg = Math.min(2000, Math.max(10, voiceDraft.estimatedKg || 55));
+        const cat = inferQuantityCategoryFromKg(voiceDraft.estimatedKg || 55);
         const env = await api.createRequest({
           householdId: household.id,
-          estimatedKg: kg,
-          quantityLabel: `Ovozli so‘rov (${kg} kg)`,
+          quantityCategory: cat,
           notes: voiceDraft.notesUz || voiceDraft.transcriptUz,
+          preventDuplicate: true,
         });
         setVoiceDraft(null);
         setVoiceText('');
-        onSync(env, `Ovozli yordamchi orqali chiqindi so‘rovi (${kg} kg) tasdiqlanib yuborildi.`);
+        onSync(env, 'So‘rovingiz qabul qilindi.');
       }
     } catch (err) {
-      onError(err instanceof Error ? err.message : 'Tasdiqlangan loyihani yuborishda xatolik');
+      onError(err instanceof Error ? err.message : 'Yuborishda xatolik yuz berdi.');
     } finally {
       setSubmittingDraft(false);
     }
   };
 
-  if (!household) return null;
+  const handleStreetChange = (streetId: string) => {
+    setSelectedStreetId(streetId);
+    const first = state.households.find((h) => h.streetId === streetId);
+    if (first) setSelectedHouseholdId(first.id);
+  };
 
-  const waitingConfirmCount = myRequests.filter((r) => r.status === 'YigibOlingan').length;
+  if (!household || !opStatus) return null;
 
-  return (
-    <div className="space-y-6">
-      {/* Header + Household Switcher */}
-      <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4 pb-5 border-b border-[#DCE7E0]">
-        <div>
-          <p className="text-xs font-medium text-[#15803D] mb-1">
-            Aholi kabineti · {mahalla?.name} · {street?.name}, {household.houseNumber}-uy
-          </p>
-          <h1 className="font-display text-2xl lg:text-3xl font-bold text-[#0F1F17]">
-            {household.ownerName}
-          </h1>
-          <p className="text-sm text-[#42584C] mt-1">
-            Xonadon kodi: <span className="font-mono font-medium">{household.code}</span> · QR:{' '}
-            <span className="font-mono font-medium text-[#14532D]">{household.qrToken}</span> · Tel:{' '}
-            {household.phone}
-          </p>
-        </div>
+  const fullAddress = `${mahalla?.name ?? ''}, ${street?.name ?? ''}, ${household.houseNumber}-uy`;
+  const friendlyScheduleDate = formatFriendlyScheduleDate(household.nextScheduledDate);
+  const currentSelectedCategory: WasteQuantityCategory | null = opStatus.activeRequest
+    ? inferQuantityCategoryFromKg(opStatus.activeRequest.estimatedKg)
+    : null;
 
-        <div className="flex flex-wrap items-end gap-3 max-w-full">
-          <div className="w-full sm:w-auto min-w-0">
-            <label htmlFor="hh-street-select" className="block text-xs font-medium text-[#42584C] mb-1">
-              Ko‘chani tanlash
-            </label>
-            <select
-              id="hh-street-select"
-              value={selectedStreetId}
-              onChange={(e) => handleStreetChange(e.target.value)}
-              className="h-10 w-full sm:w-auto max-w-full px-3 text-sm bg-white border border-[#C9DDD0] rounded-lg focus:outline-none focus:border-[#15803D]"
-            >
-              {state.streets.map((s) => {
-                const m = state.mahallas.find((mm) => mm.id === s.mahallaId);
+  const activeRouteVehicle = opStatus.activeRoute
+    ? state.vehicles.find((v) => v.id === opStatus.activeRoute?.vehicleId)
+    : opStatus.assignedScheduledRoute
+      ? state.vehicles.find((v) => v.id === opStatus.assignedScheduledRoute?.vehicleId)
+      : null;
+
+  const activeRouteDriver = opStatus.activeRoute?.driverId
+    ? state.drivers.find((d) => d.id === opStatus.activeRoute?.driverId)
+    : opStatus.assignedScheduledRoute?.driverId
+      ? state.drivers.find((d) => d.id === opStatus.assignedScheduledRoute?.driverId)
+      : null;
+
+  // Back header for the 4 secondary screens
+  const renderBackHeader = (title: string, subtitle: string) => (
+    <div className="space-y-4">
+      <button
+        type="button"
+        onClick={() => setScreen('home')}
+        className="inline-flex items-center gap-2 px-4 min-h-[48px] text-base font-semibold text-[#14532D] bg-white hover:bg-[#ECFDF3] border border-[#C9DDD0] rounded-2xl cursor-pointer transition-colors"
+      >
+        <ArrowLeft className="w-5 h-5" aria-hidden="true" />
+        <span>Orqaga</span>
+      </button>
+      <div>
+        <h1 className="font-display text-2xl sm:text-3xl font-bold text-[#0F1F17]">{title}</h1>
+        <p className="text-base text-[#42584C] mt-1">{subtitle}</p>
+      </div>
+    </div>
+  );
+
+  // =========================================================================
+  // SECONDARY SCREEN 1: MASHINA QAYERDA?
+  // =========================================================================
+  if (screen === 'truck') {
+    return (
+      <div className="space-y-6">
+        {renderBackHeader(
+          'Mashina qayerda?',
+          `${fullAddress} uchun hozirgi real xizmat holati`
+        )}
+
+        <section className="bg-white border border-[#DCE7E0] rounded-3xl p-6 sm:p-8 space-y-5">
+          {opStatus.activeRoute ? (
+            <>
+              <div className="flex items-start gap-4">
+                <div className="w-14 h-14 rounded-2xl bg-[#ECFDF3] text-[#15803D] flex items-center justify-center shrink-0">
+                  <Truck className="w-7 h-7" aria-hidden="true" />
+                </div>
+                <div className="space-y-1">
+                  <h2 className="font-display text-2xl font-bold text-[#14532D]">
+                    Mashina yo‘lda
+                  </h2>
+                  <p className="text-base text-[#374B40] leading-relaxed">
+                    {opStatus.stopsAheadCount === 0
+                      ? 'Mashina keyingi manzil sifatida sizning uyingizga kelmoqda.'
+                      : `Mashina hozir ko‘changizda ishlamoqda. Sizdan oldin ${opStatus.stopsAheadCount} ta uy qoldi.`}
+                  </p>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-4 border-t border-[#E7F0EA]">
+                <div className="p-4 rounded-2xl bg-[#F7FAF8]">
+                  <p className="text-sm text-[#526B5D]">Chiqindi mashinasi</p>
+                  <p className="text-lg font-bold text-[#0F1F17] mt-1">
+                    {activeRouteVehicle?.plateNumber ?? 'Biriktirilgan mashina'}
+                  </p>
+                </div>
+                <div className="p-4 rounded-2xl bg-[#F7FAF8]">
+                  <p className="text-sm text-[#526B5D]">Haydovchi</p>
+                  <p className="text-lg font-bold text-[#0F1F17] mt-1">
+                    {activeRouteDriver?.fullName ?? 'Mas’ul haydovchi'}
+                  </p>
+                </div>
+              </div>
+
+              {opStatus.realGps ? (
+                <div className="p-4 rounded-2xl bg-[#ECFDF3] border border-[#BBF7D0] text-base text-[#14532D] space-y-1">
+                  <p className="font-semibold">Haydovchi qurilmasining jonli GPS signali faol</p>
+                  <p className="text-sm text-[#374B40]">
+                    Oxirgi yangilanish: {formatDateTime(opStatus.realGps.timestamp)} · Aniqlik: ±
+                    {opStatus.realGps.accuracyMeters} metr
+                  </p>
+                </div>
+              ) : (
+                <div className="p-4 rounded-2xl bg-[#F7FAF8] text-base text-[#42584C]">
+                  Haydovchi telefoni jonli GPS ulashmagan. Shuning uchun taxminiy yetib kelish
+                  vaqti ko‘rsatilmaydi — mashina yetib kelishi bilan status yangilanadi.
+                </div>
+              )}
+            </>
+          ) : opStatus.assignedScheduledRoute ? (
+            <div className="flex items-start gap-4">
+              <div className="w-14 h-14 rounded-2xl bg-[#F2F7F4] text-[#14532D] flex items-center justify-center shrink-0">
+                <Clock className="w-7 h-7" aria-hidden="true" />
+              </div>
+              <div className="space-y-2">
+                <h2 className="font-display text-2xl font-bold text-[#0F1F17]">
+                  Mashina biriktirilgan, hali yo‘lga chiqmagan
+                </h2>
+                <p className="text-base text-[#42584C] leading-relaxed">
+                  {activeRouteVehicle
+                    ? `${activeRouteVehicle.plateNumber} mashinasi reysga tayinlangan. `
+                    : ''}
+                  Haydovchi reysni boshlagan zahoti bu yerda «Mashina yo‘lda» deb ko‘rinadi.
+                </p>
+              </div>
+            </div>
+          ) : opStatus.needsConfirmation ? (
+            <div className="space-y-4">
+              <div className="flex items-start gap-4">
+                <div className="w-14 h-14 rounded-2xl bg-amber-50 text-amber-700 flex items-center justify-center shrink-0">
+                  <CheckCircle2 className="w-7 h-7" aria-hidden="true" />
+                </div>
+                <div className="space-y-1">
+                  <h2 className="font-display text-2xl font-bold text-[#0F1F17]">
+                    Tasdiqlashingiz kutilmoqda
+                  </h2>
+                  <p className="text-base text-[#42584C]">
+                    Haydovchi uyingizdan chiqindini olib ketganini belgiladi. Asosiy ekranda
+                    tasdiqlang.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setScreen('home')}
+                className="w-full sm:w-auto px-6 min-h-[56px] text-base font-bold text-white bg-[#15803D] hover:bg-[#166534] rounded-2xl cursor-pointer"
+              >
+                Tasdiqlash ekraniga o‘tish
+              </button>
+            </div>
+          ) : (
+            <div className="space-y-4">
+              <div className="flex items-start gap-4">
+                <div className="w-14 h-14 rounded-2xl bg-[#F2F7F4] text-[#526B5D] flex items-center justify-center shrink-0">
+                  <Truck className="w-7 h-7" aria-hidden="true" />
+                </div>
+                <div className="space-y-2">
+                  <h2 className="font-display text-2xl font-bold text-[#0F1F17]">
+                    Hozircha ko‘changizda faol mashina yo‘q
+                  </h2>
+                  <p className="text-base text-[#42584C] leading-relaxed">
+                    Keyingi rejali yig‘im: <strong>{friendlyScheduleDate}</strong>
+                    {mahalla?.scheduleDays ? ` (${mahalla.scheduleDays})` : ''}. Agar chiqindingiz
+                    hozir tayyor bo‘lsa, asosiy ekranda «Chiqindim tayyor» tugmasini bosing.
+                  </p>
+                </div>
+              </div>
+              {!opStatus.hasActiveRequest && (
+                <button
+                  type="button"
+                  disabled={submittingReady}
+                  onClick={() => void handleOneClickReady()}
+                  className="w-full sm:w-auto px-7 min-h-[56px] text-lg font-bold text-white bg-[#15803D] hover:bg-[#166534] rounded-2xl cursor-pointer disabled:opacity-50"
+                >
+                  {submittingReady ? 'Yuborilmoqda...' : 'Chiqindim tayyor'}
+                </button>
+              )}
+            </div>
+          )}
+        </section>
+      </div>
+    );
+  }
+
+  // =========================================================================
+  // SECONDARY SCREEN 2: MAXSUS CHIQINDI
+  // =========================================================================
+  if (screen === 'special') {
+    return (
+      <div className="space-y-6">
+        {renderBackHeader(
+          'Maxsus chiqindi',
+          'Qurilish qoldiqlari, eski mebel yoki katta buyumlarni olib ketish'
+        )}
+
+        <form
+          onSubmit={handleSubmitSpecial}
+          className="bg-white border border-[#DCE7E0] rounded-3xl p-6 sm:p-8 space-y-6"
+        >
+          <div className="space-y-3">
+            <p className="text-base font-bold text-[#0F1F17]">1. Chiqindi turini tanlang</p>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              {(
+                [
+                  { id: 'Qurilish', title: 'Qurilish chiqindisi', sub: 'G‘isht, suvoq, taxta, qum' },
+                  { id: 'YirikGabarit', title: 'Katta buyumlar', sub: 'Eski mebel, shox-shabba, jihoz' },
+                ] as const
+              ).map((item) => {
+                const active = specialType === item.id;
                 return (
-                  <option key={s.id} value={s.id}>
-                    {s.name} ({m?.name})
-                  </option>
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => setSpecialType(item.id)}
+                    className={`p-4 min-h-[72px] rounded-2xl border-2 text-left transition-colors cursor-pointer ${
+                      active
+                        ? 'bg-[#ECFDF3] border-[#15803D] text-[#14532D]'
+                        : 'bg-white border-[#DCE7E0] text-[#0F1F17] hover:bg-[#F7FAF8]'
+                    }`}
+                  >
+                    <p className="text-lg font-bold">{item.title}</p>
+                    <p className="text-sm text-[#42584C] mt-0.5">{item.sub}</p>
+                  </button>
                 );
               })}
-            </select>
+            </div>
           </div>
 
-          <div className="w-full sm:w-auto min-w-0">
-            <label htmlFor="hh-select" className="block text-xs font-medium text-[#42584C] mb-1">
-              Xonadon ({streetHouseholds.length} ta)
+          <div className="space-y-3">
+            <p className="text-base font-bold text-[#0F1F17]">2. Taxminiy hajmi qancha?</p>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              {SPECIAL_SIZE_PRESETS.map((preset) => {
+                const active = specialSizeId === preset.id;
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    onClick={() => setSpecialSizeId(preset.id)}
+                    className={`p-4 min-h-[72px] rounded-2xl border-2 text-left transition-colors cursor-pointer ${
+                      active
+                        ? 'bg-[#ECFDF3] border-[#15803D] text-[#14532D]'
+                        : 'bg-white border-[#DCE7E0] text-[#0F1F17] hover:bg-[#F7FAF8]'
+                    }`}
+                  >
+                    <p className="text-base font-bold">{preset.label}</p>
+                    <p className="text-sm text-[#42584C] mt-0.5">{preset.hint}</p>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="space-y-2">
+            <label htmlFor="simple-special-desc" className="block text-base font-bold text-[#0F1F17]">
+              3. Qisqacha izoh (ixtiyoriy)
             </label>
-            <select
-              id="hh-select"
-              value={household.id}
-              onChange={(e) => setSelectedHouseholdId(e.target.value)}
-              className="h-10 w-full sm:w-auto max-w-full px-3 text-sm bg-white border border-[#C9DDD0] rounded-lg focus:outline-none focus:border-[#15803D]"
-            >
-              {streetHouseholds.map((h) => (
-                <option key={h.id} value={h.id}>
-                  {h.houseNumber}-uy — {h.ownerName}
-                </option>
-              ))}
-            </select>
+            <textarea
+              id="simple-special-desc"
+              rows={2}
+              value={specialDesc}
+              onChange={(e) => setSpecialDesc(e.target.value)}
+              placeholder="Masalan: darvoza yonida eski shkaf va 5 qop qum bor"
+              className="w-full p-4 text-base bg-white border border-[#C9DDD0] rounded-2xl focus:outline-none focus:border-[#15803D]"
+            />
           </div>
-        </div>
-      </div>
 
-      {/* Household KPI Strip */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        <div className="bg-white border border-[#DCE7E0] rounded-xl p-4">
-          <div className="flex items-center justify-between text-xs text-[#526B5D] mb-1">
-            <span>Mahalla jadvali</span>
-            <Calendar className="w-4 h-4 text-[#15803D]" aria-hidden="true" />
-          </div>
-          <p className="font-display font-bold text-base text-[#0F1F17]">{mahalla?.scheduleDays}</p>
-          <p className="text-xs text-[#42584C] mt-1 tabular-nums">
-            Navbatdagi sana: {household.nextScheduledDate}
-          </p>
-        </div>
-
-        <div className="bg-white border border-[#DCE7E0] rounded-xl p-4">
-          <div className="text-xs text-[#526B5D] mb-1">Qonuniy muddat (VMQ 95 / 648)</div>
-          <p className="font-mono font-semibold text-base text-[#0F1F17] tabular-nums">
-            {formatDateTime(legalInfo?.effectiveDeadlineIso ?? household.mandatoryDeadline)}
-          </p>
-          <p
-            className={`text-xs mt-1 font-medium tabular-nums ${
-              legalInfo?.isOverdue ? 'text-red-700' : 'text-[#15803D]'
-            }`}
+          <button
+            type="submit"
+            disabled={submittingSpecial}
+            className="w-full min-h-[60px] text-lg font-bold text-white bg-[#15803D] hover:bg-[#166534] rounded-2xl cursor-pointer disabled:opacity-50 inline-flex items-center justify-center gap-2"
           >
-            {legalInfo?.countdownText} · Har {legalInfo?.effectiveIntervalDays} kunda
-            {legalInfo?.usesStricterLocalSchedule ? ' (mahalliy tezlashtirilgan)' : ''}
-          </p>
-        </div>
+            <Send className="w-5 h-5" aria-hidden="true" />
+            <span>{submittingSpecial ? 'Yuborilmoqda...' : 'Maxsus mashina so‘rash'}</span>
+          </button>
+        </form>
 
-        <div className="bg-white border border-[#DCE7E0] rounded-xl p-4">
-          <div className="flex items-center justify-between text-xs text-[#526B5D] mb-1">
-            <span>Tasdiqlash kutilmoqda</span>
-            <CheckCircle2 className="w-4 h-4 text-[#15803D]" aria-hidden="true" />
-          </div>
-          <p className="font-display font-bold text-2xl text-[#15803D] tabular-nums">
-            {waitingConfirmCount}
-          </p>
-          <p className="text-xs text-[#42584C] mt-1">
-            Jami so‘rovlar: {myRequests.length} ta
-          </p>
-        </div>
-
-        <div className="bg-white border border-[#DCE7E0] rounded-xl p-4">
-          <div className="flex items-center justify-between text-xs text-[#526B5D] mb-1">
-            <span>Oxirgi tasdiqlangan yig‘im</span>
-            <Bell className="w-4 h-4 text-[#15803D]" aria-hidden="true" />
-          </div>
-          <p className="font-mono text-sm font-semibold text-[#0F1F17] tabular-nums">
-            {formatDateTime(household.lastConfirmedAt ?? household.lastCollectedAt)}
-          </p>
-          <p className="text-xs text-[#42584C] mt-1">
-            Bildirishnomalar: {myNotifications.length} ta
-          </p>
-        </div>
-      </div>
-
-      {/* Sub-navigation Tabs */}
-      <div className="flex flex-wrap items-center gap-1 p-1 bg-[#EEF5F0] rounded-lg border border-[#DCE7E0] w-fit max-w-full">
-        <button
-          type="button"
-          onClick={() => setActiveTab('requests')}
-          className={`px-3.5 py-2 text-xs font-semibold rounded-md transition-colors whitespace-nowrap cursor-pointer ${
-            activeTab === 'requests'
-              ? 'bg-white text-[#14532D] shadow-xs'
-              : 'text-[#42584C] hover:text-[#0F1F17]'
-          }`}
-        >
-          Chiqindi so‘rovlari
-        </button>
-        <button
-          type="button"
-          onClick={() => setActiveTab('ai-tools')}
-          className={`px-3.5 py-2 text-xs font-semibold rounded-md transition-colors whitespace-nowrap cursor-pointer ${
-            activeTab === 'ai-tools'
-              ? 'bg-white text-[#14532D] shadow-xs'
-              : 'text-[#42584C] hover:text-[#0F1F17]'
-          }`}
-        >
-          AI foto va ovozli yordamchi
-        </button>
-        <button
-          type="button"
-          onClick={() => setActiveTab('qr')}
-          className={`px-3.5 py-2 text-xs font-semibold rounded-md transition-colors whitespace-nowrap cursor-pointer ${
-            activeTab === 'qr'
-              ? 'bg-white text-[#14532D] shadow-xs'
-              : 'text-[#42584C] hover:text-[#0F1F17]'
-          }`}
-        >
-          Xonadon QR kodi
-        </button>
-        <button
-          type="button"
-          onClick={() => setActiveTab('special')}
-          className={`px-3.5 py-2 text-xs font-semibold rounded-md transition-colors whitespace-nowrap cursor-pointer ${
-            activeTab === 'special'
-              ? 'bg-white text-[#14532D] shadow-xs'
-              : 'text-[#42584C] hover:text-[#0F1F17]'
-          }`}
-        >
-          Maxsus chiqindi ({mySpecialOrders.length})
-        </button>
-        <button
-          type="button"
-          onClick={() => setActiveTab('complaints')}
-          className={`px-3.5 py-2 text-xs font-semibold rounded-md transition-colors whitespace-nowrap cursor-pointer ${
-            activeTab === 'complaints'
-              ? 'bg-white text-[#14532D] shadow-xs'
-              : 'text-[#42584C] hover:text-[#0F1F17]'
-          }`}
-        >
-          Shikoyatlar ({myComplaints.length})
-        </button>
-      </div>
-
-      {activeTab === 'requests' && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-          {/* Submit Collection Request Form */}
-          <section className="lg:col-span-5 bg-white border border-[#DCE7E0] rounded-xl p-6">
-            <h2 className="font-display text-lg font-bold text-[#0F1F17] mb-1">
-              Yangi chiqindi olib ketish so‘rovi
+        {mySpecialOrders.length > 0 && (
+          <section className="space-y-3">
+            <h2 className="font-display text-xl font-bold text-[#0F1F17]">
+              Mening maxsus buyurtmalarim
             </h2>
-            <p className="text-xs text-[#42584C] mb-5">
-              Taxminiy hajmni tanlang — so‘rov darhol AI dispetcher rejalashtirish navbatiga tushadi.
-            </p>
-
-            <form onSubmit={handleSubmitRequest} className="space-y-4">
-              <div>
-                <span className="block text-xs font-medium text-[#374B40] mb-2">
-                  Tezkor hajm tanlovi
-                </span>
-                <div className="grid grid-cols-2 gap-2">
-                  {QUANTITY_PRESETS.map((preset) => {
-                    const active = quantityLabel === preset.label;
-                    return (
-                      <button
-                        key={preset.label}
-                        type="button"
-                        onClick={() => {
-                          setQuantityLabel(preset.label);
-                          setEstimatedKg(preset.kg);
-                        }}
-                        className={`px-3 py-2 text-xs font-medium rounded-lg border text-left transition-colors cursor-pointer ${
-                          active
-                            ? 'bg-[#ECFDF3] border-[#15803D] text-[#14532D]'
-                            : 'bg-white border-[#DCE7E0] text-[#374B40] hover:bg-[#F7FAF8]'
-                        }`}
-                      >
-                        {preset.label}
-                      </button>
-                    );
-                  })}
+            <div className="space-y-3">
+              {mySpecialOrders.map((ord) => (
+                <div
+                  key={ord.id}
+                  className="bg-white border border-[#DCE7E0] rounded-2xl p-5 space-y-3"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-lg font-bold text-[#0F1F17]">
+                      {ord.wasteType === 'Qurilish' ? 'Qurilish chiqindisi' : 'Katta buyumlar'}
+                    </p>
+                    <span className="text-sm font-semibold text-[#15803D]">
+                      {SPECIAL_STATUS_LABELS[ord.status]}
+                    </span>
+                  </div>
+                  <p className="text-base text-[#42584C]">{ord.description}</p>
+                  {ord.quotedPriceUzs && (
+                    <p className="text-lg font-bold text-[#14532D]">
+                      Taklif qilingan narx: {formatUzs(ord.quotedPriceUzs)}
+                    </p>
+                  )}
+                  {ord.status === 'NarxTaklifQilindi' && (
+                    <button
+                      type="button"
+                      disabled={confirmBusyId === ord.id}
+                      onClick={() => void handleAcceptSpecialQuote(ord.id)}
+                      className="w-full sm:w-auto px-6 min-h-[52px] text-base font-bold text-white bg-[#15803D] hover:bg-[#166534] rounded-xl cursor-pointer disabled:opacity-50"
+                    >
+                      Narxni qabul qilish
+                    </button>
+                  )}
+                  {ord.status === 'Yakunlandi' && (
+                    <button
+                      type="button"
+                      disabled={confirmBusyId === ord.id}
+                      onClick={() => void handleConfirmSpecialOrder(ord.id)}
+                      className="w-full sm:w-auto px-6 min-h-[52px] text-base font-bold text-white bg-[#15803D] hover:bg-[#166534] rounded-xl cursor-pointer disabled:opacity-50"
+                    >
+                      Ha, olib ketildi
+                    </button>
+                  )}
                 </div>
-              </div>
-
-              <div>
-                <label htmlFor="req-kg" className="block text-xs font-medium text-[#374B40] mb-1">
-                  Taxminiy vazn (kg)
-                </label>
-                <input
-                  id="req-kg"
-                  type="number"
-                  min={5}
-                  max={2000}
-                  required
-                  value={estimatedKg}
-                  onChange={(e) => {
-                    const v = Number(e.target.value);
-                    setEstimatedKg(v);
-                    setQuantityLabel(`Maxsus hajm (${v} kg)`);
-                  }}
-                  className="w-full h-10 px-3 text-sm font-mono tabular-nums border border-[#C9DDD0] rounded-lg focus:outline-none focus:border-[#15803D]"
-                />
-              </div>
-
-              <div>
-                <label htmlFor="req-notes" className="block text-xs font-medium text-[#374B40] mb-1">
-                  Izoh (darvoza, qoplar soni yoki qulay vaqt)
-                </label>
-                <textarea
-                  id="req-notes"
-                  rows={3}
-                  value={notes}
-                  onChange={(e) => setNotes(e.target.value)}
-                  placeholder="Masalan: Darvoza oldida 4 ta yopiq qopda tayyor..."
-                  className="w-full p-3 text-sm border border-[#C9DDD0] rounded-lg focus:outline-none focus:border-[#15803D]"
-                />
-              </div>
-
-              <button
-                type="submit"
-                disabled={submittingReq}
-                className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-semibold text-white bg-[#15803D] hover:bg-[#166534] rounded-lg transition-colors cursor-pointer disabled:opacity-50"
-              >
-                <Send className="w-4 h-4" aria-hidden="true" />
-                <span>{submittingReq ? 'Yuborilmoqda...' : 'So‘rov yuborish'}</span>
-              </button>
-            </form>
+              ))}
+            </div>
           </section>
+        )}
+      </div>
+    );
+  }
 
-          {/* My Requests + Notifications */}
-          <div className="lg:col-span-7 space-y-6">
-            <section className="bg-white border border-[#DCE7E0] rounded-xl p-6">
-              <div className="flex items-center justify-between mb-4">
-                <h2 className="font-display text-lg font-bold text-[#0F1F17]">
-                  Mening so‘rovlarim
-                </h2>
-                <span className="text-xs text-[#526B5D] tabular-nums">
-                  Jami {myRequests.length} ta
-                </span>
+  // =========================================================================
+  // SECONDARY SCREEN 3: XIZMATLAR TARIXI
+  // =========================================================================
+  if (screen === 'history') {
+    return (
+      <div className="space-y-6">
+        {renderBackHeader('Xizmatlar tarixi', 'Yuborilgan so‘rovlar va bildirishnomalar')}
+
+        <section className="space-y-3">
+          <h2 className="font-display text-xl font-bold text-[#0F1F17]">So‘rovlarim</h2>
+          {myRequests.length === 0 ? (
+            <div className="bg-white border border-[#DCE7E0] rounded-2xl p-6 text-base text-[#42584C]">
+              Hozircha yuborilgan so‘rovlar yo‘q.
+            </div>
+          ) : (
+            <div className="space-y-3">
+              {myRequests.slice(0, 12).map((req) => {
+                const simple = getSimpleRequestStatusUz(req, state);
+                return (
+                  <div
+                    key={req.id}
+                    className="bg-white border border-[#DCE7E0] rounded-2xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                  >
+                    <div className="space-y-1">
+                      <p className={`text-lg font-bold ${simple.toneClass}`}>{simple.label}</p>
+                      <p className="text-base text-[#42584C]">
+                        {req.quantityLabel} · {formatDateTime(req.createdAt)}
+                      </p>
+                    </div>
+                    {req.status === 'YigibOlingan' && (
+                      <button
+                        type="button"
+                        disabled={confirmBusyId === req.id}
+                        onClick={() => void handleConfirmYes(req.id)}
+                        className="px-5 min-h-[48px] text-base font-bold text-white bg-[#15803D] hover:bg-[#166534] rounded-xl cursor-pointer shrink-0"
+                      >
+                        Ha, olib ketildi
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+
+        {myNotifications.length > 0 && (
+          <section className="space-y-3">
+            <h2 className="font-display text-xl font-bold text-[#0F1F17]">Xabarlar</h2>
+            <div className="bg-white border border-[#DCE7E0] rounded-2xl divide-y divide-[#E7F0EA]">
+              {myNotifications.slice(0, 8).map((n) => (
+                <div key={n.id} className="p-4 sm:p-5 space-y-1">
+                  <div className="flex items-baseline justify-between gap-3">
+                    <p className="text-base font-bold text-[#0F1F17]">{n.title}</p>
+                    <span className="text-xs text-[#526B5D] shrink-0">
+                      {formatDateTime(n.createdAt)}
+                    </span>
+                  </div>
+                  <p className="text-base text-[#42584C]">{n.message}</p>
+                </div>
+              ))}
+            </div>
+          </section>
+        )}
+      </div>
+    );
+  }
+
+  // =========================================================================
+  // SECONDARY SCREEN 4: MUROJAAT YUBORISH
+  // =========================================================================
+  if (screen === 'appeal') {
+    return (
+      <div className="space-y-6">
+        {renderBackHeader(
+          'Murojaat yuborish',
+          'Muammo yoki taklifingiz bo‘lsa, qisqacha yozib qoldiring'
+        )}
+
+        <form
+          onSubmit={handleSubmitAppeal}
+          className="bg-white border border-[#DCE7E0] rounded-3xl p-6 sm:p-8 space-y-5"
+        >
+          <div className="space-y-3">
+            <p className="text-base font-bold text-[#0F1F17]">Mavzuni tanlang</p>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              {APPEAL_QUICK_REASONS.map((reason) => {
+                const active = appealCategory === reason;
+                return (
+                  <button
+                    key={reason}
+                    type="button"
+                    onClick={() => setAppealCategory(reason)}
+                    className={`px-4 min-h-[54px] rounded-2xl border-2 text-base font-semibold text-left transition-colors cursor-pointer ${
+                      active
+                        ? 'bg-[#ECFDF3] border-[#15803D] text-[#14532D]'
+                        : 'bg-white border-[#DCE7E0] text-[#0F1F17] hover:bg-[#F7FAF8]'
+                    }`}
+                  >
+                    {reason}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="space-y-2">
+            <label htmlFor="simple-appeal-text" className="block text-base font-bold text-[#0F1F17]">
+              Tafsilot (ixtiyoriy)
+            </label>
+            <textarea
+              id="simple-appeal-text"
+              rows={3}
+              value={appealText}
+              onChange={(e) => setAppealText(e.target.value)}
+              placeholder="Masalan: bugun ertalab mashina ko‘chamizga kirmadi"
+              className="w-full p-4 text-base bg-white border border-[#C9DDD0] rounded-2xl focus:outline-none focus:border-[#15803D]"
+            />
+          </div>
+
+          <button
+            type="submit"
+            disabled={submittingAppeal}
+            className="w-full min-h-[60px] text-lg font-bold text-white bg-[#15803D] hover:bg-[#166534] rounded-2xl cursor-pointer disabled:opacity-50 inline-flex items-center justify-center gap-2"
+          >
+            <Send className="w-5 h-5" aria-hidden="true" />
+            <span>{submittingAppeal ? 'Yuborilmoqda...' : 'Murojaatni yuborish'}</span>
+          </button>
+        </form>
+
+        {(myComplaints.length > 0 || myDisputes.length > 0) && (
+          <section className="space-y-3">
+            <h2 className="font-display text-xl font-bold text-[#0F1F17]">
+              Yuborilgan murojaatlarim
+            </h2>
+            <div className="space-y-3">
+              {myDisputes.map((dsp) => (
+                <div
+                  key={dsp.id}
+                  className="bg-white border border-[#DCE7E0] rounded-2xl p-5 space-y-1.5"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-base font-bold text-[#0F1F17]">Xizmat bo‘yicha e’tiroz</p>
+                    <span className="text-sm font-semibold text-amber-700">
+                      {DISPUTE_STATUS_LABELS[dsp.status]}
+                    </span>
+                  </div>
+                  <p className="text-base text-[#42584C]">{dsp.reason}</p>
+                  {dsp.dispatcherResolutionNote && (
+                    <p className="text-sm font-medium text-[#14532D] pt-1">
+                      Javob: {dsp.dispatcherResolutionNote}
+                    </p>
+                  )}
+                </div>
+              ))}
+              {myComplaints.map((cmp) => (
+                <div
+                  key={cmp.id}
+                  className="bg-white border border-[#DCE7E0] rounded-2xl p-5 space-y-1.5"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-base font-bold text-[#0F1F17]">{cmp.category}</p>
+                    <span className="text-sm font-semibold text-[#15803D]">
+                      {COMPLAINT_STATUS_LABELS[cmp.status]}
+                    </span>
+                  </div>
+                  <p className="text-base text-[#42584C]">{cmp.description}</p>
+                  {cmp.resolutionNote && (
+                    <p className="text-sm font-medium text-[#14532D] pt-1">
+                      Javob: {cmp.resolutionNote}
+                    </p>
+                  )}
+                </div>
+              ))}
+            </div>
+          </section>
+        )}
+      </div>
+    );
+  }
+
+  // =========================================================================
+  // MAIN CITIZEN HOME SCREEN (3-SECOND FLOW)
+  // =========================================================================
+  return (
+    <div className="space-y-6 sm:space-y-8">
+      {/* 1. Primary Citizen Card: Name + Address + Next Date + Simple Status + Giant Action */}
+      <section className="bg-white border border-[#DCE7E0] rounded-3xl p-6 sm:p-8 lg:p-10 shadow-xs">
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 lg:gap-10 items-center">
+          {/* Left: Resident Name, Simple Address, Next Date, Simple Status */}
+          <div className="lg:col-span-6 space-y-5">
+            <div className="space-y-1.5">
+              <h1 className="font-display text-3xl sm:text-4xl font-extrabold tracking-tight text-[#0F1F17] leading-tight">
+                {household.ownerName}
+              </h1>
+              <p className="text-lg text-[#42584C] flex items-start gap-2">
+                <MapPin className="w-5 h-5 text-[#15803D] shrink-0 mt-1" aria-hidden="true" />
+                <span>{fullAddress}</span>
+              </p>
+            </div>
+
+            <div className="pt-4 border-t border-[#E7F0EA] grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div className="space-y-1">
+                <p className="text-sm font-medium text-[#526B5D] flex items-center gap-1.5">
+                  <Calendar className="w-4 h-4 text-[#15803D]" aria-hidden="true" />
+                  <span>Keyingi yig‘im kuni</span>
+                </p>
+                <p className="text-xl font-bold text-[#0F1F17]">{friendlyScheduleDate}</p>
+                {mahalla?.scheduleDays && (
+                  <p className="text-sm text-[#526B5D]">{mahalla.scheduleDays}</p>
+                )}
               </div>
 
-              {myRequests.length === 0 ? (
-                <p className="text-sm text-[#526B5D] py-6 text-center border border-dashed border-[#DCE7E0] rounded-lg">
-                  Ushbu xonadon uchun faol so‘rovlar hali yo‘q. Chapdagi forma orqali birinchi
-                  so‘rovni yuboring.
+              <div className="space-y-1">
+                <p className="text-sm font-medium text-[#526B5D]">Joriy holat</p>
+                <p
+                  className={`text-xl font-bold ${
+                    opStatus.status === 'TasdiqlashKutilmoqda'
+                      ? 'text-amber-700'
+                      : opStatus.status === 'MashinaYolda' ||
+                          opStatus.status === 'ChiqindiOlibKetildi' ||
+                          opStatus.status === 'SorovQabulQilindi'
+                        ? 'text-[#15803D]'
+                        : 'text-[#0F1F17]'
+                  }`}
+                >
+                  {opStatus.labelUz}
                 </p>
-              ) : (
-                <div className="divide-y divide-[#E7F0EA]">
-                  {myRequests.map((req) => {
-                    const assignedRoute = req.assignedRouteId
-                      ? state.routes.find((r) => r.id === req.assignedRouteId)
-                      : undefined;
-                    const stageIndex =
-                      req.status === 'Tasdiqlangan'
-                        ? 6
-                        : req.status === 'YigibOlingan'
-                          ? 4
-                          : assignedRoute?.status === 'Jarayonda'
-                            ? 3
-                            : req.status === 'Rejalashtirilgan'
-                              ? 2
-                              : 1;
-                    const lifecycleSteps = [
-                      'So‘rov',
-                      'AI tahlil',
-                      'Tasdiq',
-                      'Haydovchi',
-                      'Yig‘im',
-                      'Aholi tasdig‘i',
-                      'Hisobot',
-                    ];
-                    const linkedDispute = myDisputes.find((d) => d.requestId === req.id);
+                <p className="text-sm text-[#42584C] leading-snug">{opStatus.helperUz}</p>
+              </div>
+            </div>
+          </div>
 
-                    return (
-                      <div key={req.id} className="py-4 first:pt-0 last:pb-0 space-y-3">
-                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                          <div className="space-y-1">
-                            <div className="flex flex-wrap items-center gap-2 text-sm">
-                              <span className="font-semibold text-[#0F1F17] tabular-nums">
-                                {formatKg(req.actualCollectedKg ?? req.estimatedKg)}
-                              </span>
-                              <span className="text-[#9AB0A3]" aria-hidden="true">·</span>
-                              <span className={statusTone(req.status)}>
-                                {REQUEST_STATUS_LABELS[req.status]}
-                              </span>
-                              <span className="text-[#9AB0A3]" aria-hidden="true">·</span>
-                              <span className="text-xs text-[#526B5D]">
-                                {DATA_SOURCE_LABELS[req.measurementSource ?? req.source]}
-                              </span>
-                            </div>
-                            <p className="text-xs text-[#42584C]">
-                              {req.quantityLabel} {req.notes ? `— ${req.notes}` : ''}
-                            </p>
-                            <p className="text-xs text-[#526B5D] font-mono tabular-nums">
-                              Majburiy muddat: {formatDateTime(req.mandatoryDeadline)}
-                              {req.actualCollectedKg
-                                ? ` · Kiritilgan vazn: ${formatKg(req.actualCollectedKg)}`
-                                : ''}
-                            </p>
-                          </div>
+          {/* Right: Dominant One-Click Primary Action Zone */}
+          <div className="lg:col-span-6 space-y-4">
+            {/* Case A: Driver completed pickup -> Resident confirms with 2 big buttons */}
+            {opStatus.needsConfirmation && opStatus.activeRequest ? (
+              <div className="p-5 sm:p-6 rounded-2xl bg-[#FFFBEB] border border-amber-200 space-y-4">
+                <div className="space-y-1">
+                  <p className="text-xl font-bold text-[#0F1F17]">
+                    Chiqindi olib ketildimi?
+                  </p>
+                  <p className="text-base text-[#42584C]">
+                    Haydovchi yig‘imni yakunlaganini belgiladi. Iltimos, tasdiqlang.
+                  </p>
+                </div>
 
-                          <div className="flex flex-wrap items-center gap-2 shrink-0">
-                            {req.status === 'YigibOlingan' && (
-                              <>
-                                <button
-                                  type="button"
-                                  onClick={() => void handleConfirmCollection(req.id)}
-                                  disabled={busyId === req.id}
-                                  className="px-3.5 py-2 text-xs font-semibold text-white bg-[#15803D] hover:bg-[#166534] rounded-lg transition-colors whitespace-nowrap cursor-pointer disabled:opacity-50"
-                                >
-                                  {busyId === req.id ? 'Tasdiqlanmoqda...' : 'Olib ketilganini tasdiqlash'}
-                                </button>
-                                {!linkedDispute && (
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      setDisputeTargetReqId((prev) => (prev === req.id ? null : req.id))
-                                    }
-                                    className="px-3 py-2 text-xs font-semibold text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 rounded-lg whitespace-nowrap cursor-pointer"
-                                  >
-                                    E’tiroz bildirish
-                                  </button>
-                                )}
-                              </>
-                            )}
-                            {req.status === 'Tasdiqlangan' && (
-                              <span className="text-xs font-semibold text-emerald-700 whitespace-nowrap">
-                                Tasdiqlangan · {formatDateTime(req.confirmedByResidentAt)}
-                              </span>
-                            )}
-                          </div>
-                        </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <button
+                    type="button"
+                    disabled={confirmBusyId === opStatus.activeRequest.id}
+                    onClick={() => void handleConfirmYes(opStatus.activeRequest!.id)}
+                    className="min-h-[64px] px-5 text-lg font-bold text-white bg-[#15803D] hover:bg-[#166534] active:scale-[0.99] rounded-2xl cursor-pointer disabled:opacity-50 inline-flex items-center justify-center gap-2 transition-transform"
+                  >
+                    <Check className="w-6 h-6" aria-hidden="true" />
+                    <span>Ha, olib ketildi</span>
+                  </button>
 
-                        {/* 7-step service lifecycle bar */}
-                        <div className="flex flex-wrap items-center gap-1 text-[10px]">
-                          {lifecycleSteps.map((stepName, idx) => (
+                  <button
+                    type="button"
+                    disabled={confirmBusyId === opStatus.activeRequest.id}
+                    onClick={() => setShowNotCollectedBox((v) => !v)}
+                    className="min-h-[64px] px-5 text-lg font-bold text-red-800 bg-white hover:bg-red-50 border-2 border-red-300 active:scale-[0.99] rounded-2xl cursor-pointer disabled:opacity-50 inline-flex items-center justify-center gap-2 transition-transform"
+                  >
+                    <X className="w-6 h-6" aria-hidden="true" />
+                    <span>Yo‘q, olib ketilmadi</span>
+                  </button>
+                </div>
+
+                {showNotCollectedBox && (
+                  <div className="pt-3 border-t border-amber-200 space-y-3">
+                    <label
+                      htmlFor="not-collected-reason"
+                      className="block text-sm font-semibold text-[#0F1F17]"
+                    >
+                      Qisqacha izoh (dispetcherga yuboriladi):
+                    </label>
+                    <input
+                      id="not-collected-reason"
+                      type="text"
+                      value={notCollectedReason}
+                      onChange={(e) => setNotCollectedReason(e.target.value)}
+                      className="w-full min-h-[48px] px-4 text-base bg-white border border-amber-300 rounded-xl focus:outline-none focus:border-red-600"
+                    />
+                    <button
+                      type="button"
+                      disabled={confirmBusyId === opStatus.activeRequest.id}
+                      onClick={() => void handleConfirmNoSubmit(opStatus.activeRequest!.id)}
+                      className="w-full min-h-[52px] text-base font-bold text-white bg-red-700 hover:bg-red-800 rounded-xl cursor-pointer disabled:opacity-50"
+                    >
+                      Dispetcherga xabar berish
+                    </button>
+                  </div>
+                )}
+              </div>
+            ) : opStatus.status === 'MashinaYolda' ? (
+              /* Case B: Truck is genuinely on an active Jarayonda route for this household */
+              <div className="p-6 rounded-2xl bg-[#ECFDF3] border border-[#BBF7D0] space-y-4">
+                <div className="flex items-center gap-3">
+                  <div className="w-12 h-12 rounded-2xl bg-[#15803D] text-white flex items-center justify-center shrink-0">
+                    <Truck className="w-6 h-6" aria-hidden="true" />
+                  </div>
+                  <div>
+                    <p className="text-xl font-bold text-[#14532D]">Mashina yo‘lda</p>
+                    <p className="text-base text-[#374B40]">
+                      {activeRouteVehicle?.plateNumber ?? 'Chiqindi mashinasi'}
+                      {activeRouteDriver ? ` · ${activeRouteDriver.fullName}` : ''}
+                    </p>
+                  </div>
+                </div>
+                <p className="text-base text-[#14532D]">{opStatus.helperUz}</p>
+                <button
+                  type="button"
+                  onClick={() => setScreen('truck')}
+                  className="w-full min-h-[52px] text-base font-bold text-[#14532D] bg-white hover:bg-[#F7FAF8] border border-[#BBF7D0] rounded-xl cursor-pointer"
+                >
+                  Batafsil ko‘rish
+                </button>
+              </div>
+            ) : opStatus.status === 'SorovQabulQilindi' && opStatus.activeRequest ? (
+              /* Case C: Request sent -> Prevent duplicate, show optional simple 3-button quantity picker */
+              <div className="p-5 sm:p-6 rounded-2xl bg-[#ECFDF3] border border-[#BBF7D0] space-y-4">
+                <div className="flex items-center gap-3">
+                  <CheckCircle2 className="w-8 h-8 text-[#15803D] shrink-0" aria-hidden="true" />
+                  <div>
+                    <p className="text-xl font-bold text-[#14532D]">So‘rov qabul qilindi</p>
+                    <p className="text-sm sm:text-base text-[#374B40]">
+                      Dispetcher xabardor qilindi. Qayta bosish shart emas.
+                    </p>
+                  </div>
+                </div>
+
+                {opStatus.activeRequest.status === 'Kutilmoqda' && (
+                  <div className="pt-3 border-t border-[#BBF7D0] space-y-2.5">
+                    <p className="text-sm sm:text-base font-semibold text-[#14532D]">
+                      Chiqindi hajmi qancha? (ixtiyoriy)
+                    </p>
+                    <div className="grid grid-cols-3 gap-2 sm:gap-2.5">
+                      {HOUSEHOLD_QUANTITY_OPTIONS.map((opt) => {
+                        const selected = currentSelectedCategory === opt.id;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            disabled={updatingQty}
+                            onClick={() => void handleSelectQuantityCategory(opt.id)}
+                            className={`min-h-[68px] px-1.5 sm:px-2.5 py-2.5 rounded-xl border-2 text-center transition-colors cursor-pointer disabled:opacity-60 ${
+                              selected
+                                ? 'bg-[#15803D] border-[#15803D] text-white'
+                                : 'bg-white border-[#C9DDD0] text-[#0F1F17] hover:border-[#15803D]'
+                            }`}
+                          >
+                            <span className="block text-[15px] sm:text-lg font-bold leading-tight">
+                              {opt.labelUz}
+                            </span>
                             <span
-                              key={stepName}
-                              className={`px-2 py-0.5 rounded border ${
-                                idx <= stageIndex
-                                  ? 'bg-[#ECFDF3] text-[#14532D] border-[#BBF7D0] font-semibold'
-                                  : 'bg-[#F7FAF8] text-[#7A9184] border-[#E7F0EA]'
+                              className={`block text-[11px] sm:text-xs leading-snug mt-1 ${
+                                selected ? 'text-emerald-100' : 'text-[#526B5D]'
                               }`}
                             >
-                              {idx + 1}. {stepName}
+                              {opt.hintUz}
                             </span>
-                          ))}
-                        </div>
-
-                        {linkedDispute && (
-                          <div className="p-2.5 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-950">
-                            <strong>E’tiroz ({DISPUTE_STATUS_LABELS[linkedDispute.status]}):</strong>{' '}
-                            {linkedDispute.reason}
-                            {linkedDispute.dispatcherResolutionNote
-                              ? ` — Dispetcher: ${linkedDispute.dispatcherResolutionNote}`
-                              : ''}
-                          </div>
-                        )}
-
-                        {disputeTargetReqId === req.id && (
-                          <div className="p-3 rounded-lg bg-red-50/70 border border-red-200 flex flex-col sm:flex-row gap-2">
-                            <input
-                              type="text"
-                              placeholder="Nima sababdan haydovchi tasdig‘iga qo‘shilmaysiz? (masalan, chiqindi olib ketilmagan)"
-                              value={disputeReason}
-                              onChange={(e) => setDisputeReason(e.target.value)}
-                              className="flex-1 h-9 px-3 text-xs bg-white border border-red-200 rounded-lg"
-                            />
-                            <button
-                              type="button"
-                              disabled={busyId === req.id}
-                              onClick={() => void handleOpenDispute(req.id)}
-                              className="px-3.5 h-9 text-xs font-semibold text-white bg-red-700 hover:bg-red-800 rounded-lg cursor-pointer whitespace-nowrap"
-                            >
-                              E’tirozni yuborish
-                            </button>
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </section>
-
-            <section className="bg-white border border-[#DCE7E0] rounded-xl p-6">
-              <h2 className="font-display text-base font-bold text-[#0F1F17] mb-3">
-                Xonadon bildirishnomalari (yaqinlashuv va yig‘im)
-              </h2>
-              {myNotifications.length === 0 ? (
-                <p className="text-xs text-[#526B5D]">Yangi bildirishnomalar yo‘q.</p>
-              ) : (
-                <div className="divide-y divide-[#E7F0EA]">
-                  {myNotifications.slice(0, 6).map((n) => (
-                    <div key={n.id} className="py-3 first:pt-0 last:pb-0">
-                      <div className="flex items-center justify-between gap-2">
-                        <p className="text-sm font-semibold text-[#0F1F17]">{n.title}</p>
-                        <span className="text-[11px] font-mono text-[#526B5D] tabular-nums">
-                          {formatDateTime(n.createdAt)}
-                        </span>
-                      </div>
-                      <p className="text-xs text-[#42584C] mt-0.5">{n.message}</p>
+                          </button>
+                        );
+                      })}
                     </div>
-                  ))}
-                </div>
-              )}
-            </section>
+                  </div>
+                )}
+              </div>
+            ) : (
+              /* Case D: Ready to notify with ONE large green button */
+              <div className="space-y-3">
+                <button
+                  type="button"
+                  disabled={submittingReady}
+                  onClick={() => void handleOneClickReady()}
+                  className="w-full min-h-[76px] px-6 py-4 text-xl sm:text-2xl font-extrabold text-white bg-[#15803D] hover:bg-[#166534] active:scale-[0.99] rounded-2xl shadow-sm cursor-pointer disabled:opacity-50 inline-flex items-center justify-center gap-3 transition-transform"
+                >
+                  <CheckCircle2 className="w-7 h-7 shrink-0" aria-hidden="true" />
+                  <span>{submittingReady ? 'Yuborilmoqda...' : 'Chiqindim tayyor'}</span>
+                </button>
+                <p className="text-sm sm:text-base text-center text-[#42584C]">
+                  Bir marta bosing — dispetcherga darhol xabar boradi.
+                </p>
+              </div>
+            )}
           </div>
         </div>
-      )}
+      </section>
 
-      {activeTab === 'ai-tools' && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-          {/* AI Waste Image Classification */}
-          <section className="lg:col-span-6 bg-white border border-[#DCE7E0] rounded-xl p-6 space-y-4">
-            <div className="flex items-center gap-2">
-              <Camera className="w-5 h-5 text-[#15803D]" aria-hidden="true" />
-              <h2 className="font-display text-lg font-bold text-[#0F1F17]">
-                AI chiqindi foto tasniflash
-              </h2>
+      {/* 2. Four Simple Secondary Feature Cards */}
+      <section aria-label="Qo‘shimcha xizmatlar" className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+        <button
+          type="button"
+          onClick={() => setScreen('truck')}
+          className="bg-white hover:bg-[#F3FAF6] border border-[#DCE7E0] rounded-2xl p-5 sm:p-6 min-h-[112px] flex items-center justify-between gap-4 text-left cursor-pointer transition-colors"
+        >
+          <div className="flex items-center gap-4 min-w-0">
+            <div className="w-14 h-14 rounded-2xl bg-[#ECFDF3] text-[#15803D] flex items-center justify-center shrink-0">
+              <Truck className="w-7 h-7" aria-hidden="true" />
             </div>
-            <p className="text-xs text-[#42584C]">
-              Chiqindi suratini yuklang — Gemini uni maishiy, qurilish, yirik gabaritli yoki qayta
-              ishlanadigan turga ajratadi. Qurilish va yirik gabaritli chiqindilar maxsus texnika
-              buyurtmasiga yo‘naltiriladi.
-            </p>
+            <div className="min-w-0">
+              <h2 className="font-display text-xl font-bold text-[#0F1F17]">Mashina qayerda?</h2>
+              <p className="text-sm sm:text-base text-[#42584C] mt-0.5 truncate">
+                {opStatus.activeRoute
+                  ? 'Mashina hozir ko‘changizda'
+                  : 'Hozirgi xizmat holatini ko‘rish'}
+              </p>
+            </div>
+          </div>
+          <ChevronRight className="w-6 h-6 text-[#526B5D] shrink-0" aria-hidden="true" />
+        </button>
 
+        <button
+          type="button"
+          onClick={() => setScreen('special')}
+          className="bg-white hover:bg-[#F3FAF6] border border-[#DCE7E0] rounded-2xl p-5 sm:p-6 min-h-[112px] flex items-center justify-between gap-4 text-left cursor-pointer transition-colors"
+        >
+          <div className="flex items-center gap-4 min-w-0">
+            <div className="w-14 h-14 rounded-2xl bg-[#ECFDF3] text-[#15803D] flex items-center justify-center shrink-0">
+              <PackagePlus className="w-7 h-7" aria-hidden="true" />
+            </div>
+            <div className="min-w-0">
+              <h2 className="font-display text-xl font-bold text-[#0F1F17]">Maxsus chiqindi</h2>
+              <p className="text-sm sm:text-base text-[#42584C] mt-0.5 truncate">
+                Qurilish qoldig‘i va eski mebel
+              </p>
+            </div>
+          </div>
+          <ChevronRight className="w-6 h-6 text-[#526B5D] shrink-0" aria-hidden="true" />
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setScreen('history')}
+          className="bg-white hover:bg-[#F3FAF6] border border-[#DCE7E0] rounded-2xl p-5 sm:p-6 min-h-[112px] flex items-center justify-between gap-4 text-left cursor-pointer transition-colors"
+        >
+          <div className="flex items-center gap-4 min-w-0">
+            <div className="w-14 h-14 rounded-2xl bg-[#ECFDF3] text-[#15803D] flex items-center justify-center shrink-0">
+              <History className="w-7 h-7" aria-hidden="true" />
+            </div>
+            <div className="min-w-0">
+              <h2 className="font-display text-xl font-bold text-[#0F1F17]">Xizmatlar tarixi</h2>
+              <p className="text-sm sm:text-base text-[#42584C] mt-0.5 truncate">
+                {myRequests.length > 0
+                  ? `${myRequests.length} ta so‘rov va xabarlar`
+                  : 'So‘rovlar va xabarlar ro‘yxati'}
+              </p>
+            </div>
+          </div>
+          <ChevronRight className="w-6 h-6 text-[#526B5D] shrink-0" aria-hidden="true" />
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setScreen('appeal')}
+          className="bg-white hover:bg-[#F3FAF6] border border-[#DCE7E0] rounded-2xl p-5 sm:p-6 min-h-[112px] flex items-center justify-between gap-4 text-left cursor-pointer transition-colors"
+        >
+          <div className="flex items-center gap-4 min-w-0">
+            <div className="w-14 h-14 rounded-2xl bg-[#ECFDF3] text-[#15803D] flex items-center justify-center shrink-0">
+              <MessageSquare className="w-7 h-7" aria-hidden="true" />
+            </div>
+            <div className="min-w-0">
+              <h2 className="font-display text-xl font-bold text-[#0F1F17]">Murojaat yuborish</h2>
+              <p className="text-sm sm:text-base text-[#42584C] mt-0.5 truncate">
+                Savol, taklif yoki e’tiroz bildirish
+              </p>
+            </div>
+          </div>
+          <ChevronRight className="w-6 h-6 text-[#526B5D] shrink-0" aria-hidden="true" />
+        </button>
+      </section>
+
+      {/* 3. Expandable Secondary Section: QR, Household ID, Legal Compliance, AI Photo, Voice, Demo Switcher */}
+      <section className="bg-white border border-[#DCE7E0] rounded-2xl overflow-hidden">
+        <button
+          type="button"
+          onClick={() => setAdvancedOpen((v) => !v)}
+          aria-expanded={advancedOpen}
+          className="w-full px-5 sm:px-6 min-h-[60px] flex items-center justify-between gap-4 text-left hover:bg-[#F7FAF8] cursor-pointer transition-colors"
+        >
+          <span className="text-base font-semibold text-[#374B40]">
+            Qo‘shimcha imkoniyatlar va sozlamalar (QR kod, ovozli yordamchi, rasm tahlili)
+          </span>
+          {advancedOpen ? (
+            <ChevronUp className="w-5 h-5 text-[#526B5D] shrink-0" aria-hidden="true" />
+          ) : (
+            <ChevronDown className="w-5 h-5 text-[#526B5D] shrink-0" aria-hidden="true" />
+          )}
+        </button>
+
+        {advancedOpen && (
+          <div className="px-5 sm:px-6 pb-6 pt-4 border-t border-[#E7F0EA] space-y-6">
+            {/* Demo Household Switcher */}
             <div className="space-y-3">
-              <label className="flex items-center justify-center gap-2 px-4 py-3 border border-dashed border-[#9FC4AD] bg-[#F7FAF8] hover:bg-[#ECFDF3] rounded-lg text-xs font-semibold text-[#14532D] cursor-pointer">
-                <Upload className="w-4 h-4" aria-hidden="true" />
-                <span>Chiqindi suratini tanlash (JPEG, PNG, WebP · maks. 4 MB)</span>
-                <input
-                  type="file"
-                  accept="image/jpeg,image/png,image/webp"
-                  onChange={handlePhotoFileChange}
-                  className="sr-only"
-                />
-              </label>
+              <h3 className="font-display text-base font-bold text-[#0F1F17]">
+                Boshqa xonadonni tanlash (DEMO)
+              </h3>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label htmlFor="adv-street-select" className="block text-sm text-[#42584C] mb-1">
+                    Ko‘cha
+                  </label>
+                  <select
+                    id="adv-street-select"
+                    value={selectedStreetId}
+                    onChange={(e) => handleStreetChange(e.target.value)}
+                    className="w-full min-h-[46px] px-3 text-base bg-white border border-[#C9DDD0] rounded-xl"
+                  >
+                    {state.streets.map((s) => {
+                      const m = state.mahallas.find((mm) => mm.id === s.mahallaId);
+                      return (
+                        <option key={s.id} value={s.id}>
+                          {s.name} ({m?.name})
+                        </option>
+                      );
+                    })}
+                  </select>
+                </div>
+                <div>
+                  <label htmlFor="adv-hh-select" className="block text-sm text-[#42584C] mb-1">
+                    Xonadon ({streetHouseholds.length} ta)
+                  </label>
+                  <select
+                    id="adv-hh-select"
+                    value={household.id}
+                    onChange={(e) => setSelectedHouseholdId(e.target.value)}
+                    className="w-full min-h-[46px] px-3 text-base bg-white border border-[#C9DDD0] rounded-xl"
+                  >
+                    {streetHouseholds.map((h) => (
+                      <option key={h.id} value={h.id}>
+                        {h.houseNumber}-uy — {h.ownerName}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+            </div>
 
-              {photoPreviewUrl && (
-                <div className="space-y-3">
-                  <img
-                    src={photoPreviewUrl}
-                    alt="Yuklangan chiqindi fotosurati"
-                    className="w-full max-h-56 object-cover rounded-lg border border-[#DCE7E0]"
+            {/* Household QR Code & Legal Compliance Info */}
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-5 pt-5 border-t border-[#E7F0EA]">
+              <div className="space-y-3">
+                <h3 className="font-display text-base font-bold text-[#0F1F17] flex items-center gap-2">
+                  <QrCode className="w-5 h-5 text-[#15803D]" aria-hidden="true" />
+                  <span>Xonadon QR kodi va ma’lumotlari</span>
+                </h3>
+                <div className="flex items-center gap-4">
+                  {qrDataUrl && (
+                    <img
+                      src={qrDataUrl}
+                      alt="Xonadon QR kodi"
+                      className="w-28 h-28 rounded-xl border border-[#DCE7E0] bg-white p-1.5 shrink-0"
+                    />
+                  )}
+                  <div className="text-sm text-[#374B40] space-y-1">
+                    <p>
+                      Xonadon kodi: <span className="font-mono font-semibold">{household.code}</span>
+                    </p>
+                    <p>
+                      QR belgisi:{' '}
+                      <span className="font-mono font-semibold text-[#14532D]">
+                        {household.qrToken}
+                      </span>
+                    </p>
+                    <p>Telefon: {household.phone}</p>
+                  </div>
+                </div>
+              </div>
+
+              {legalInfo && (
+                <div className="space-y-2">
+                  <h3 className="font-display text-base font-bold text-[#0F1F17]">
+                    Qonuniy xizmat muddati (VMQ 95 / 648)
+                  </h3>
+                  <p className="text-sm text-[#42584C]">
+                    Toifa: <strong>{SERVICE_CATEGORY_LABELS[legalInfo.category]}</strong> · Majburiy
+                    davriylik: har <strong>{legalInfo.effectiveIntervalDays} kunda</strong>
+                  </p>
+                  <p
+                    className={`text-sm font-semibold ${
+                      legalInfo.isOverdue ? 'text-red-700' : 'text-[#15803D]'
+                    }`}
+                  >
+                    {legalInfo.countdownText}
+                  </p>
+                </div>
+              )}
+            </div>
+
+            {/* AI Photo Recognition + Uzbek Voice Assistant */}
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-5 pt-5 border-t border-[#E7F0EA]">
+              {/* Photo AI */}
+              <div className="space-y-3">
+                <h3 className="font-display text-base font-bold text-[#0F1F17] flex items-center gap-2">
+                  <Camera className="w-5 h-5 text-[#15803D]" aria-hidden="true" />
+                  <span>Surat orqali chiqindi turini aniqlash</span>
+                </h3>
+                <label className="inline-flex items-center gap-2 px-4 min-h-[46px] text-sm font-semibold text-[#14532D] bg-[#ECFDF3] hover:bg-[#DCFCE7] border border-[#BBF7D0] rounded-xl cursor-pointer">
+                  <Upload className="w-4 h-4" aria-hidden="true" />
+                  <span>Surat yuklash</span>
+                  <input
+                    type="file"
+                    accept="image/jpeg,image/png,image/webp"
+                    onChange={handlePhotoFileChange}
+                    className="sr-only"
+                  />
+                </label>
+
+                {photoPreviewUrl && (
+                  <div className="space-y-2.5">
+                    <img
+                      src={photoPreviewUrl}
+                      alt="Yuklangan chiqindi surati"
+                      className="w-full max-h-44 object-cover rounded-xl border border-[#DCE7E0]"
+                    />
+                    <button
+                      type="button"
+                      disabled={classifyingPhoto}
+                      onClick={() => void handleClassifyPhoto()}
+                      className="px-4 min-h-[44px] text-sm font-semibold text-white bg-[#15803D] hover:bg-[#166534] rounded-xl cursor-pointer disabled:opacity-50"
+                    >
+                      {classifyingPhoto ? 'Tahlil qilinmoqda...' : 'Turini aniqlash'}
+                    </button>
+                  </div>
+                )}
+
+                {classification && (
+                  <div className="p-3.5 rounded-xl bg-[#F7FAF8] border border-[#DCE7E0] space-y-2 text-sm">
+                    <p className="font-semibold text-[#0F1F17]">
+                      Aniqlangan tur: {WASTE_IMAGE_CATEGORY_LABELS[correctedCategory]}
+                    </p>
+                    <p className="text-[#42584C]">{classification.reasoningUz}</p>
+                    <button
+                      type="button"
+                      onClick={handleApplyClassification}
+                      className="px-4 min-h-[44px] text-sm font-semibold text-white bg-[#15803D] hover:bg-[#166534] rounded-xl cursor-pointer"
+                    >
+                      Shu tur bo‘yicha so‘rov yuborish
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {/* Voice Assistant */}
+              <div className="space-y-3">
+                <h3 className="font-display text-base font-bold text-[#0F1F17] flex items-center gap-2">
+                  <Mic className="w-5 h-5 text-[#15803D]" aria-hidden="true" />
+                  <span>Ovozli yordamchi</span>
+                </h3>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={toggleSpeechRecognition}
+                    className={`inline-flex items-center gap-2 px-4 min-h-[46px] text-sm font-semibold rounded-xl cursor-pointer ${
+                      isListening
+                        ? 'bg-red-600 text-white'
+                        : 'bg-[#ECFDF3] text-[#14532D] border border-[#BBF7D0]'
+                    }`}
+                  >
+                    {isListening ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
+                    <span>{isListening ? 'To‘xtatish' : 'Gapirish'}</span>
+                  </button>
+                  <label className="inline-flex items-center gap-2 px-4 min-h-[46px] text-sm font-semibold text-[#374B40] bg-[#F7FAF8] border border-[#DCE7E0] rounded-xl cursor-pointer">
+                    <Upload className="w-4 h-4" aria-hidden="true" />
+                    <span>Ovoz fayli</span>
+                    <input
+                      type="file"
+                      accept="audio/*"
+                      onChange={handleAudioUpload}
+                      className="sr-only"
+                    />
+                  </label>
+                </div>
+
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    value={voiceText}
+                    onChange={(e) => setVoiceText(e.target.value)}
+                    placeholder="Masalan: chiqindim tayyor, olib keting"
+                    className="flex-1 min-h-[46px] px-3.5 text-sm bg-white border border-[#C9DDD0] rounded-xl"
                   />
                   <button
                     type="button"
-                    onClick={() => void handleClassifyPhoto()}
-                    disabled={classifyingPhoto}
-                    className="w-full py-2.5 px-4 text-xs font-semibold text-white bg-[#15803D] hover:bg-[#166534] rounded-lg cursor-pointer disabled:opacity-50"
+                    disabled={parsingVoice}
+                    onClick={() => void handleParseVoiceText()}
+                    className="px-4 min-h-[46px] text-sm font-semibold text-white bg-[#15803D] hover:bg-[#166534] rounded-xl cursor-pointer disabled:opacity-50"
                   >
-                    {classifyingPhoto ? 'Gemini suratni tahlil qilmoqda...' : 'AI bilan tasniflash'}
+                    {parsingVoice ? '...' : 'Tahlil'}
                   </button>
                 </div>
-              )}
 
-              {classification && (
-                <div className="p-4 bg-[#F7FAF8] border border-[#DCE7E0] rounded-lg space-y-3">
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                    <span className="font-bold text-[#14532D]">
-                      {WASTE_IMAGE_CATEGORY_LABELS[classification.category]}
-                    </span>
-                    <span className="font-mono font-semibold text-[#374B40] tabular-nums">
-                      Ishonch darajasi: {classification.confidencePercent}%
-                    </span>
-                  </div>
-                  <p className="text-xs text-[#374B40]">{classification.reasoningUz}</p>
-                  <p className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-md p-2.5">
-                    {classification.weightDisclaimerUz}
-                  </p>
-
-                  <div className="space-y-1.5">
-                    <label
-                      htmlFor="corr-cat"
-                      className="block text-xs font-medium text-[#374B40]"
+                {voiceDraft && (
+                  <div className="p-3.5 rounded-xl bg-[#ECFDF3] border border-[#BBF7D0] space-y-2 text-sm">
+                    <p className="font-semibold text-[#14532D]">{voiceDraft.notesUz}</p>
+                    <button
+                      type="button"
+                      disabled={submittingDraft}
+                      onClick={() => void handleConfirmVoiceDraft()}
+                      className="px-4 min-h-[44px] text-sm font-semibold text-white bg-[#15803D] hover:bg-[#166534] rounded-xl cursor-pointer disabled:opacity-50"
                     >
-                      Inson nazorati (toifani tuzatish mumkin):
-                    </label>
-                    <select
-                      id="corr-cat"
-                      value={correctedCategory}
-                      onChange={(e) => setCorrectedCategory(e.target.value as WasteImageCategory)}
-                      className="w-full h-9 px-3 text-xs bg-white border border-[#C9DDD0] rounded-lg"
-                    >
-                      {(Object.keys(WASTE_IMAGE_CATEGORY_LABELS) as WasteImageCategory[]).map(
-                        (cat) => (
-                          <option key={cat} value={cat}>
-                            {WASTE_IMAGE_CATEGORY_LABELS[cat]}
-                          </option>
-                        )
-                      )}
-                    </select>
+                      {submittingDraft ? 'Yuborilmoqda...' : 'Tasdiqlash va yuborish'}
+                    </button>
                   </div>
-
-                  <button
-                    type="button"
-                    onClick={handleApplyClassification}
-                    className="w-full py-2 px-3 text-xs font-semibold text-white bg-[#15803D] hover:bg-[#166534] rounded-lg cursor-pointer"
-                  >
-                    {correctedCategory === 'Qurilish' || correctedCategory === 'YirikGabarit'
-                      ? 'Maxsus chiqindi buyurtmasiga yo‘naltirish'
-                      : 'Maishiy chiqindi so‘roviga qo‘shish'}
-                  </button>
-                </div>
-              )}
-            </div>
-          </section>
-
-          {/* Uzbek Voice Assistant */}
-          <section className="lg:col-span-6 bg-white border border-[#DCE7E0] rounded-xl p-6 space-y-4">
-            <div className="flex items-center gap-2">
-              <Mic className="w-5 h-5 text-[#15803D]" aria-hidden="true" />
-              <h2 className="font-display text-lg font-bold text-[#0F1F17]">
-                Ovozli yordamchi (O‘zbekcha)
-              </h2>
-            </div>
-            <p className="text-xs text-[#42584C]">
-              O‘zbek tilida ovozli gapiring, audio yuklang yoki matn yozing. Tizim so‘rov loyihasini
-              tuzadi va faqat sizning aniq tasdig‘ingizdan so‘ng yuboradi.
-            </p>
-
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                onClick={toggleSpeechRecognition}
-                className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg border cursor-pointer ${
-                  isListening
-                    ? 'bg-red-50 text-red-700 border-red-300'
-                    : 'bg-[#ECFDF3] text-[#14532D] border-[#BBF7D0]'
-                }`}
-              >
-                {isListening ? (
-                  <>
-                    <MicOff className="w-4 h-4" aria-hidden="true" />
-                    <span>Yozib olishni to‘xtatish</span>
-                  </>
-                ) : (
-                  <>
-                    <Mic className="w-4 h-4" aria-hidden="true" />
-                    <span>O‘zbekcha gapirish</span>
-                  </>
                 )}
-              </button>
-
-              <label className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-[#374B40] bg-[#F7FAF8] hover:bg-[#EEF5F0] border border-[#DCE7E0] rounded-lg cursor-pointer">
-                <Upload className="w-3.5 h-3.5" aria-hidden="true" />
-                <span>Audio fayl yuklash</span>
-                <input
-                  type="file"
-                  accept="audio/*"
-                  onChange={(e) => void handleAudioUpload(e)}
-                  className="sr-only"
-                />
-              </label>
-            </div>
-
-            <div className="space-y-2">
-              <label htmlFor="voice-text-input" className="block text-xs font-medium text-[#374B40]">
-                Ovozli matn (yoki matnli muqobil)
-              </label>
-              <textarea
-                id="voice-text-input"
-                rows={3}
-                value={voiceText}
-                onChange={(e) => setVoiceText(e.target.value)}
-                placeholder="Masalan: Darvoza oldida 4 ta qop maishiy chiqindi tayyor, taxminan 70 kg, bugun olib ketishsin..."
-                className="w-full p-3 text-sm border border-[#C9DDD0] rounded-lg focus:outline-none focus:border-[#15803D]"
-              />
-              <button
-                type="button"
-                onClick={() => void handleParseVoiceText()}
-                disabled={parsingVoice}
-                className="w-full py-2.5 px-4 text-xs font-semibold text-white bg-[#15803D] hover:bg-[#166534] rounded-lg cursor-pointer disabled:opacity-50"
-              >
-                {parsingVoice ? 'Tahlil qilinmoqda...' : 'So‘rov loyihasini tayyorlash'}
-              </button>
-            </div>
-
-            {voiceDraft && (
-              <div className="p-4 bg-[#ECFDF3] border border-[#BBF7D0] rounded-lg space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                  <span className="font-bold text-[#14532D]">
-                    Tasdiqlash uchun tayyorlangan loyiha
-                  </span>
-                  <span className="font-mono text-[#374B40]">
-                    Tahlilchi: {voiceDraft.provider}
-                  </span>
-                </div>
-                <div className="text-xs text-[#374B40] space-y-1">
-                  <p>
-                    Yo‘nalish:{' '}
-                    <strong>
-                      {voiceDraft.intent === 'maxsus'
-                        ? `Maxsus chiqindi (${voiceDraft.wasteType})`
-                        : voiceDraft.intent === 'shikoyat'
-                          ? `Shikoyat (${voiceDraft.complaintCategory})`
-                          : 'Maishiy chiqindi so‘rovi'}
-                    </strong>
-                  </p>
-                  <p className="font-mono tabular-nums">
-                    Taxminiy vazn: <strong>{voiceDraft.estimatedKg} kg</strong>
-                  </p>
-                  <p>Matn: {voiceDraft.notesUz || voiceDraft.transcriptUz}</p>
-                  {voiceDraft.warningUz && (
-                    <p className="text-[11px] text-amber-800">{voiceDraft.warningUz}</p>
-                  )}
-                </div>
-                <div className="flex flex-wrap items-center gap-2 pt-1">
-                  <button
-                    type="button"
-                    onClick={() => void handleConfirmVoiceDraft()}
-                    disabled={submittingDraft}
-                    className="px-4 py-2 text-xs font-semibold text-white bg-[#15803D] hover:bg-[#166534] rounded-lg cursor-pointer disabled:opacity-50"
-                  >
-                    {submittingDraft ? 'Yuborilmoqda...' : 'Tasdiqlab yuborish'}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setVoiceDraft(null)}
-                    className="px-3.5 py-2 text-xs font-semibold text-[#374B40] bg-white border border-[#DCE7E0] rounded-lg cursor-pointer"
-                  >
-                    Bekor qilish
-                  </button>
-                </div>
               </div>
-            )}
-          </section>
-        </div>
-      )}
-
-      {activeTab === 'qr' && (
-        <section className="bg-white border border-[#DCE7E0] rounded-xl p-6 grid grid-cols-1 md:grid-cols-12 gap-6 items-center">
-          <div className="md:col-span-4 flex flex-col items-center justify-center p-4 bg-[#F7FAF8] border border-[#DCE7E0] rounded-xl space-y-2">
-            {qrDataUrl ? (
-              <img
-                src={qrDataUrl}
-                alt={`Xonadon QR kodi ${household.qrToken}`}
-                className="w-44 h-44 rounded-lg bg-white p-2 border border-[#DCE7E0]"
-              />
-            ) : (
-              <div className="w-44 h-44 flex items-center justify-center bg-white border border-[#DCE7E0] rounded-lg">
-                <QrCode className="w-12 h-12 text-[#526B5D]" />
-              </div>
-            )}
-            <span className="font-mono text-sm font-bold text-[#14532D] tracking-wide">
-              {household.qrToken}
-            </span>
+            </div>
           </div>
-
-          <div className="md:col-span-8 space-y-3">
-            <h2 className="font-display text-xl font-bold text-[#0F1F17]">
-              Xonadon QR identifikatori
-            </h2>
-            <p className="text-sm text-[#42584C]">
-              Ushbu QR kod darvoza yoki chiqindi qutisi oldiga yopishtirish uchun mo‘ljallangan.
-              Vakolatli haydovchi QR kodni skanerlaganda yig‘im vaqti va reys raqami tizimda qayd
-              etiladi.
-            </p>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
-              <div className="p-3 bg-[#F7FAF8] rounded-lg border border-[#DCE7E0]">
-                <span className="text-[#526B5D]">Toifa (VMQ 95 / 648)</span>
-                <p className="font-semibold text-[#0F1F17] mt-0.5">
-                  {SERVICE_CATEGORY_LABELS[household.serviceCategory ?? 'shahar_xonadon']}
-                </p>
-              </div>
-              <div className="p-3 bg-[#F7FAF8] rounded-lg border border-[#DCE7E0]">
-                <span className="text-[#526B5D]">Oxirgi QR skanerlash</span>
-                <p className="font-mono font-semibold text-[#0F1F17] mt-0.5 tabular-nums">
-                  {household.lastQrScannedAt
-                    ? formatDateTime(household.lastQrScannedAt)
-                    : 'Hali skanerlanmagan'}
-                </p>
-              </div>
-            </div>
-            <p className="text-xs text-[#374B40] bg-[#ECFDF3] border border-[#BBF7D0] rounded-lg p-3">
-              Maxfiylik va nazorat kafolati: QR kod ichida shaxsiy ma’lumotlar (F.I.Sh., telefon
-              raqami) saqlanmaydi. QR skanerlash faqat yig‘im faktini to‘ldiradi va hech qachon
-              aholining yakuniy tasdig‘ini almashtirmaydi. QR kodsiz xonadonlar uchun qo‘lda qayd
-              etish saqlanib qoladi.
-            </p>
-          </div>
-        </section>
-      )}
-
-      {activeTab === 'special' && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-          <section className="lg:col-span-5 bg-white border border-[#DCE7E0] rounded-xl p-6">
-            <h2 className="font-display text-lg font-bold text-[#0F1F17] mb-1">
-              Maxsus chiqindi buyurtmasi
-            </h2>
-            <p className="text-xs text-[#42584C] mb-5">
-              Qurilish qoldiqlari yoki yirik gabaritli mebel/texnikalar uchun alohida KamAZ Maxsus
-              texnika chaqiring.
-            </p>
-            <form onSubmit={handleSubmitSpecial} className="space-y-4">
-              <div>
-                <label htmlFor="ah-sp-type" className="block text-xs font-medium text-[#374B40] mb-1">
-                  Chiqindi turi
-                </label>
-                <select
-                  id="ah-sp-type"
-                  value={specialType}
-                  onChange={(e) => setSpecialType(e.target.value as SpecialWasteType)}
-                  className="w-full h-10 px-3 text-sm bg-white border border-[#C9DDD0] rounded-lg"
-                >
-                  <option value="Qurilish">Qurilish chiqindisi (g‘isht, beton, suvoq)</option>
-                  <option value="YirikGabarit">
-                    Yirik gabaritli chiqindi (mebel, shkaflar, texnika)
-                  </option>
-                </select>
-              </div>
-              <div>
-                <label htmlFor="ah-sp-kg" className="block text-xs font-medium text-[#374B40] mb-1">
-                  Taxminiy vazn (kg)
-                </label>
-                <input
-                  id="ah-sp-kg"
-                  type="number"
-                  min={100}
-                  max={6500}
-                  required
-                  value={specialKg}
-                  onChange={(e) => setSpecialKg(Number(e.target.value))}
-                  className="w-full h-10 px-3 text-sm font-mono tabular-nums border border-[#C9DDD0] rounded-lg"
-                />
-              </div>
-              <div>
-                <label htmlFor="ah-sp-desc" className="block text-xs font-medium text-[#374B40] mb-1">
-                  Tavsif
-                </label>
-                <textarea
-                  id="ah-sp-desc"
-                  rows={3}
-                  required
-                  value={specialDesc}
-                  onChange={(e) => setSpecialDesc(e.target.value)}
-                  placeholder="Masalan: Ta’mirdan chiqqan 20 qop beton bo‘laklari va eski eshiklar..."
-                  className="w-full p-3 text-sm border border-[#C9DDD0] rounded-lg"
-                />
-              </div>
-              <button
-                type="submit"
-                disabled={submittingSpecial}
-                className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-semibold text-white bg-[#15803D] hover:bg-[#166534] rounded-lg cursor-pointer disabled:opacity-50"
-              >
-                <PackagePlus className="w-4 h-4" aria-hidden="true" />
-                <span>{submittingSpecial ? 'Yuborilmoqda...' : 'Maxsus buyurtma yuborish'}</span>
-              </button>
-            </form>
-          </section>
-
-          <section className="lg:col-span-7 bg-white border border-[#DCE7E0] rounded-xl p-6">
-            <h2 className="font-display text-lg font-bold text-[#0F1F17] mb-4">
-              Maxsus buyurtmalarim va narx takliflari
-            </h2>
-            {mySpecialOrders.length === 0 ? (
-              <p className="text-sm text-[#526B5D] py-6 text-center border border-dashed border-[#DCE7E0] rounded-lg">
-                Hozircha maxsus chiqindi buyurtmalari yo‘q.
-              </p>
-            ) : (
-              <div className="divide-y divide-[#E7F0EA]">
-                {mySpecialOrders.map((order) => (
-                  <div
-                    key={order.id}
-                    className="py-4 first:pt-0 last:pb-0 flex flex-col sm:flex-row sm:items-center justify-between gap-4"
-                  >
-                    <div className="space-y-1">
-                      <div className="flex flex-wrap items-center gap-2 text-sm">
-                        <span className="font-semibold text-[#0F1F17]">
-                          {order.wasteType === 'Qurilish'
-                            ? 'Qurilish chiqindisi'
-                            : 'Yirik gabaritli'}
-                        </span>
-                        <span className="text-[#9AB0A3]" aria-hidden="true">
-                          ·
-                        </span>
-                        <span className="font-mono tabular-nums text-[#374B40]">
-                          {formatKg(order.actualKg ?? order.estimatedKg)}
-                        </span>
-                        <span className="text-[#9AB0A3]" aria-hidden="true">
-                          ·
-                        </span>
-                        <span className={statusTone(order.status)}>
-                          {SPECIAL_STATUS_LABELS[order.status]}
-                        </span>
-                      </div>
-                      <p className="text-xs text-[#42584C]">{order.description}</p>
-                      {order.quotedPriceUzs && (
-                        <p className="text-xs font-semibold text-[#14532D] tabular-nums">
-                          Narx taklifi: {formatUzs(order.quotedPriceUzs)}{' '}
-                          {order.quoteNote ? `— ${order.quoteNote}` : ''}
-                        </p>
-                      )}
-                    </div>
-
-                    {order.status === 'NarxTaklifQilindi' && (
-                      <button
-                        type="button"
-                        onClick={() => void handleAcceptSpecialQuote(order.id)}
-                        disabled={busyId === order.id}
-                        className="px-4 py-2 text-xs font-semibold text-white bg-[#15803D] hover:bg-[#166534] rounded-lg whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
-                      >
-                        {busyId === order.id ? 'Tasdiqlanmoqda...' : 'Narx taklifini qabul qilish'}
-                      </button>
-                    )}
-                    {order.status === 'Yakunlandi' && (
-                      <button
-                        type="button"
-                        onClick={() => void handleConfirmSpecialOrder(order.id)}
-                        disabled={busyId === order.id}
-                        className="px-4 py-2 text-xs font-semibold text-white bg-[#15803D] hover:bg-[#166534] rounded-lg whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
-                      >
-                        {busyId === order.id ? 'Tasdiqlanmoqda...' : 'Maxsus yig‘imni tasdiqlash'}
-                      </button>
-                    )}
-                    {order.status === 'Tasdiqlangan' && (
-                      <span className="text-xs font-semibold text-emerald-700 whitespace-nowrap">
-                        Tasdiqlangan · {formatDateTime(order.confirmedByCustomerAt)}
-                      </span>
-                    )}
-                  </div>
-                ))}
-              </div>
-            )}
-          </section>
-        </div>
-      )}
-
-      {activeTab === 'complaints' && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-          <section className="lg:col-span-5 bg-white border border-[#DCE7E0] rounded-xl p-6">
-            <h2 className="font-display text-lg font-bold text-[#0F1F17] mb-1">
-              Shikoyat yoki murojaat yuborish
-            </h2>
-            <p className="text-xs text-[#42584C] mb-5">
-              Xizmat sifati yoki grafik bo‘yicha muammo bo‘lsa, administratorga xabar bering.
-            </p>
-            <form onSubmit={handleSubmitComplaint} className="space-y-4">
-              <div>
-                <label htmlFor="cmp-cat" className="block text-xs font-medium text-[#374B40] mb-1">
-                  Yo‘nalish
-                </label>
-                <select
-                  id="cmp-cat"
-                  value={complaintCategory}
-                  onChange={(e) => setComplaintCategory(e.target.value)}
-                  className="w-full h-10 px-3 text-sm bg-white border border-[#C9DDD0] rounded-lg"
-                >
-                  <option value="Grafikdan kechikish">Grafikdan kechikish</option>
-                  <option value="Chiqindi to‘liq olinmagan">Chiqindi to‘liq olinmagan</option>
-                  <option value="Xizmat madaniyati">Xizmat madaniyati</option>
-                  <option value="Hisob-kitob va tarif">Hisob-kitob va tarif</option>
-                </select>
-              </div>
-              <div>
-                <label htmlFor="cmp-desc" className="block text-xs font-medium text-[#374B40] mb-1">
-                  Murojaat tafsiloti
-                </label>
-                <textarea
-                  id="cmp-desc"
-                  rows={4}
-                  required
-                  value={complaintDesc}
-                  onChange={(e) => setComplaintDesc(e.target.value)}
-                  placeholder="Muammoni qisqa va aniq yozing..."
-                  className="w-full p-3 text-sm border border-[#C9DDD0] rounded-lg"
-                />
-              </div>
-              <button
-                type="submit"
-                disabled={submittingComplaint}
-                className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-semibold text-white bg-[#15803D] hover:bg-[#166534] rounded-lg cursor-pointer disabled:opacity-50"
-              >
-                <MessageSquareWarning className="w-4 h-4" aria-hidden="true" />
-                <span>{submittingComplaint ? 'Yuborilmoqda...' : 'Shikoyat yuborish'}</span>
-              </button>
-            </form>
-          </section>
-
-          <section className="lg:col-span-7 bg-white border border-[#DCE7E0] rounded-xl p-6">
-            <h2 className="font-display text-lg font-bold text-[#0F1F17] mb-4">
-              Yuborilgan shikoyatlar
-            </h2>
-            {myComplaints.length === 0 ? (
-              <p className="text-sm text-[#526B5D] py-6 text-center border border-dashed border-[#DCE7E0] rounded-lg">
-                Ushbu xonadondan shikoyatlar yuborilmagan.
-              </p>
-            ) : (
-              <div className="divide-y divide-[#E7F0EA]">
-                {myComplaints.map((c) => (
-                  <div key={c.id} className="py-3.5 first:pt-0 last:pb-0">
-                    <div className="flex items-center justify-between gap-2 text-sm">
-                      <span className="font-semibold text-[#0F1F17]">{c.category}</span>
-                      <span className={statusTone(c.status)}>
-                        {COMPLAINT_STATUS_LABELS[c.status]}
-                      </span>
-                    </div>
-                    <p className="text-xs text-[#42584C] mt-1">{c.description}</p>
-                    {c.resolutionNote && (
-                      <p className="text-xs text-emerald-800 mt-1.5 font-medium">
-                        Javob: {c.resolutionNote}
-                      </p>
-                    )}
-                    <p className="text-[11px] font-mono text-[#526B5D] mt-1">
-                      {formatDateTime(c.createdAt)}
-                    </p>
-                  </div>
-                ))}
-              </div>
-            )}
-          </section>
-        </div>
-      )}
+        )}
+      </section>
     </div>
   );
 }

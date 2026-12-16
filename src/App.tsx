@@ -19,10 +19,6 @@ import { WeighbridgePage } from './components/WeighbridgePage';
 import { EnterprisePage } from './components/EnterprisePage';
 import { TelegramMiniAppPage } from './components/TelegramMiniAppPage';
 import { GovIntegrationPage } from './components/GovIntegrationPage';
-import { CorporateRoiPage } from './components/CorporateRoiPage';
-import { BusinessModelPage } from './components/BusinessModelPage';
-import { PilotEvidencePage } from './components/PilotEvidencePage';
-import { HackathonDemoPage } from './components/HackathonDemoPage';
 
 const VALID_VIEWS: AppViewId[] = [
   'aholi',
@@ -41,10 +37,6 @@ const VALID_VIEWS: AppViewId[] = [
   'enterprise',
   'telegram',
   'gov-integration',
-  'roi-calculator',
-  'business-model',
-  'pilot-evidence',
-  'hackathon-demo',
 ];
 
 function readInitialView(): AppViewId | null {
@@ -333,22 +325,6 @@ export default function App() {
           state={envelope.state}
           onSync={handleSync}
           onError={handleError}
-        />
-      )}
-      {activeView === 'roi-calculator' && <CorporateRoiPage state={envelope.state} />}
-      {activeView === 'business-model' && <BusinessModelPage />}
-      {activeView === 'pilot-evidence' && (
-        <PilotEvidencePage
-          state={envelope.state}
-          analytics={envelope.analytics}
-          onStateChange={(env) => handleSync(env)}
-        />
-      )}
-      {activeView === 'hackathon-demo' && (
-        <HackathonDemoPage
-          state={envelope.state}
-          onNavigate={handleSelectView}
-          onStateChange={(env) => handleSync(env)}
         />
       )}
     </WorkspaceShell>
