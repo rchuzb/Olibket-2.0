@@ -4,6 +4,9 @@ import {
   BarChart3,
   Briefcase,
   Building2,
+  Calculator,
+  ClipboardCheck,
+  Coins,
   Cpu,
   Globe2,
   Home,
@@ -11,7 +14,9 @@ import {
   LayoutGrid,
   Leaf,
   Map as MapIcon,
+  MapPin,
   Menu,
+  Presentation,
   Radio,
   RotateCcw,
   Scale,
@@ -21,11 +26,13 @@ import {
   Wrench,
   X,
 } from 'lucide-react';
-import type { AppViewId, RoleId } from '../shared/types';
+import type { AppViewId, RoleId, TerritoryId } from '../shared/types';
 import { VIEW_LABELS } from '../lib/format';
 
 interface WorkspaceShellProps {
   activeView: AppViewId;
+  territoryId: TerritoryId;
+  onSwitchTerritory: (territory: TerritoryId) => Promise<void>;
   onSelectView: (view: AppViewId) => void;
   onGoHome: () => void;
   onResetDemo: () => Promise<void>;
@@ -60,8 +67,17 @@ const NAV_ENTERPRISE: Array<{ id: AppViewId; label: string; desc: string; icon: 
   { id: 'gov-integration', label: 'Davlat integratsiyasi', desc: 'Toza Makon · Eksport', icon: Landmark },
 ];
 
+const NAV_STRATEGY: Array<{ id: AppViewId; label: string; desc: string; icon: typeof Home }> = [
+  { id: 'hackathon-demo', label: 'Xakaton demo', desc: '10 bosqichli taqdimot', icon: Presentation },
+  { id: 'roi-calculator', label: 'Korxona ROI', desc: 'Iqtisodiy samaradorlik', icon: Calculator },
+  { id: 'business-model', label: 'Biznes modeli', desc: 'B2B SaaS · 0 so‘m aholi', icon: Coins },
+  { id: 'pilot-evidence', label: 'Pilot natijalari', desc: 'Gipoteza va dalillar', icon: ClipboardCheck },
+];
+
 export function WorkspaceShell({
   activeView,
+  territoryId,
+  onSwitchTerritory,
   onSelectView,
   onGoHome,
   onResetDemo,
@@ -137,15 +153,46 @@ export function WorkspaceShell({
         <nav aria-label="Rol va intellekt modullari" className="flex-1 p-3 space-y-3 overflow-y-auto">
           {renderNavSection('Rolni tezkor almashtirish', NAV_ROLES)}
           <div className="h-px bg-[#E7F0EA] mx-2" />
+          {renderNavSection('Taqdimot, ROI va pilot', NAV_STRATEGY)}
+          <div className="h-px bg-[#E7F0EA] mx-2" />
           {renderNavSection('AI intellekt va monitoring', NAV_INTELLIGENCE)}
           <div className="h-px bg-[#E7F0EA] mx-2" />
           {renderNavSection('Operatsion va korporativ', NAV_ENTERPRISE)}
         </nav>
 
         <div className="p-4 border-t border-[#DCE7E0] space-y-2.5">
-          <p className="text-[11px] text-[#526B5D] leading-snug">
-            Barcha 5 rol va intellekt modullari yagona persistent bazada ishlaydi.
-          </p>
+          <div className="space-y-1.5">
+            <p className="text-[10px] font-semibold text-[#526B5D] uppercase tracking-wide flex items-center gap-1">
+              <MapPin className="w-3 h-3 text-[#15803D]" aria-hidden="true" />
+              <span>Sintetik DEMO hududi</span>
+            </p>
+            <div className="grid grid-cols-2 gap-1 p-1 bg-[#F2F7F4] rounded-lg border border-[#DCE7E0]">
+              <button
+                type="button"
+                disabled={resetting}
+                onClick={() => void onSwitchTerritory('toshkent')}
+                className={`py-1 text-[11px] font-semibold rounded cursor-pointer ${
+                  territoryId === 'toshkent'
+                    ? 'bg-white text-[#14532D] shadow-xs'
+                    : 'text-[#42584C] hover:text-[#0F1F17]'
+                }`}
+              >
+                Toshkent
+              </button>
+              <button
+                type="button"
+                disabled={resetting}
+                onClick={() => void onSwitchTerritory('jizzax')}
+                className={`py-1 text-[11px] font-semibold rounded cursor-pointer ${
+                  territoryId === 'jizzax'
+                    ? 'bg-white text-[#14532D] shadow-xs'
+                    : 'text-[#42584C] hover:text-[#0F1F17]'
+                }`}
+              >
+                Jizzax pilot
+              </button>
+            </div>
+          </div>
           <button
             type="button"
             onClick={() => void onResetDemo()}
@@ -193,11 +240,39 @@ export function WorkspaceShell({
               <div className="h-px bg-[#DCE7E0]" />
               {renderNavSection('Rollar', NAV_ROLES, true)}
               <div className="h-px bg-[#DCE7E0]" />
+              {renderNavSection('Taqdimot, ROI va pilot', NAV_STRATEGY, true)}
+              <div className="h-px bg-[#DCE7E0]" />
               {renderNavSection('AI intellekt va monitoring', NAV_INTELLIGENCE, true)}
               <div className="h-px bg-[#DCE7E0]" />
               {renderNavSection('Operatsion va korporativ', NAV_ENTERPRISE, true)}
             </div>
-            <div className="p-4 border-t border-[#DCE7E0]">
+            <div className="p-4 border-t border-[#DCE7E0] space-y-2">
+              <div className="grid grid-cols-2 gap-1 p-1 bg-[#F2F7F4] rounded-lg border border-[#DCE7E0]">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMobileMenuOpen(false);
+                    void onSwitchTerritory('toshkent');
+                  }}
+                  className={`py-1.5 text-xs font-semibold rounded cursor-pointer ${
+                    territoryId === 'toshkent' ? 'bg-white text-[#14532D]' : 'text-[#42584C]'
+                  }`}
+                >
+                  Toshkent
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMobileMenuOpen(false);
+                    void onSwitchTerritory('jizzax');
+                  }}
+                  className={`py-1.5 text-xs font-semibold rounded cursor-pointer ${
+                    territoryId === 'jizzax' ? 'bg-white text-[#14532D]' : 'text-[#42584C]'
+                  }`}
+                >
+                  Jizzax pilot
+                </button>
+              </div>
               <button
                 type="button"
                 onClick={() => {

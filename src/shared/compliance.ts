@@ -284,3 +284,58 @@ export function formatDeadlineCountdownUz(hoursRemaining: number): string {
   }
   return `${Math.max(0, Math.round(hoursRemaining))} soat qoldi`;
 }
+
+/**
+ * Automatically regenerates recurring collection obligations for:
+ * 1) Households whose effective legal/local deadline is within 24h or overdue
+ * 2) Active business contracts whose recurring service interval has elapsed
+ * Never relaxes or extends an existing earlier deadline.
+ */
+export function regenerateRecurringObligations(
+  state: AppState,
+  nowMs = Date.now()
+): { regeneratedHouseholds: number; regeneratedContracts: number } {
+  const config = state.legalComplianceConfig ?? DEFAULT_LEGAL_COMPLIANCE_CONFIG;
+  let regeneratedHouseholds = 0;
+  let regeneratedContracts = 0;
+
+  for (const hh of state.households) {
+    const effectiveIso = computeHouseholdEffectiveDeadlineIso(hh, config);
+    const effectiveMs = Date.parse(effectiveIso);
+    const storedMs = Date.parse(hh.mandatoryDeadline);
+    // Keep strictly the earliest deadline (never extend)
+    if (Number.isFinite(effectiveMs) && (!Number.isFinite(storedMs) || effectiveMs < storedMs)) {
+      hh.mandatoryDeadline = effectiveIso;
+    }
+    const bindingMs = Date.parse(hh.mandatoryDeadline);
+    if (!hh.requiresPickup && Number.isFinite(bindingMs) && bindingMs <= nowMs + 24 * 3600 * 1000) {
+      hh.requiresPickup = true;
+      regeneratedHouseholds += 1;
+    }
+  }
+
+  for (const cnt of state.contracts) {
+    if (cnt.status !== 'Faol') continue;
+    const intervalDays =
+      cnt.serviceFrequency === 'HarKuni'
+        ? 1
+        : cnt.serviceFrequency === 'Haftada3Marta'
+          ? 2.33
+          : 3.5;
+    if (cnt.lastCollectedAt) {
+      const nextDueMs = Date.parse(cnt.lastCollectedAt) + intervalDays * 24 * 3600 * 1000;
+      const storedMs = Date.parse(cnt.nextMandatoryDeadline);
+      if (Number.isFinite(nextDueMs) && (!Number.isFinite(storedMs) || nextDueMs < storedMs)) {
+        cnt.nextMandatoryDeadline = new Date(nextDueMs).toISOString();
+      }
+    }
+    const deadlineMs = Date.parse(cnt.nextMandatoryDeadline);
+    if (!cnt.requiresPickup && Number.isFinite(deadlineMs) && deadlineMs <= nowMs + 12 * 3600 * 1000) {
+      cnt.requiresPickup = true;
+      regeneratedContracts += 1;
+    }
+  }
+
+  return { regeneratedHouseholds, regeneratedContracts };
+}
+

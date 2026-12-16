@@ -1,4 +1,4 @@
-import type { AppState } from './types.ts';
+import type { AppState, StopKind } from './types.ts';
 import { buildPendingObligations } from './planner.ts';
 import { computeAnalytics } from './analytics.ts';
 
@@ -11,6 +11,26 @@ export interface SimulationParams {
   driverHourlyCostUzs: number; // default 45000
   maintenancePerKmUzs: number; // default 2400
   includeScheduledHouseholds: boolean;
+}
+
+export interface DailyDemandItem {
+  kind: StopKind;
+  targetId: string;
+  streetId: string;
+  mahallaId: string;
+  estimatedKg: number;
+  mandatoryDeadline: string;
+  stage: 'Kutilmoqda' | 'Tasdiqlangan' | 'Jarayonda' | 'Yakunlangan';
+}
+
+export interface DailyDemandSnapshot {
+  items: DailyDemandItem[];
+  pendingCount: number;
+  approvedCount: number;
+  activeCount: number;
+  completedCount: number;
+  totalUniquePoints: number;
+  totalWeightKg: number;
 }
 
 export interface ScenarioMetrics {
@@ -32,6 +52,7 @@ export interface SimulationResult {
   params: SimulationParams;
   equivalentCoverageVerified: boolean;
   totalDemandUnits: number;
+  demandSnapshot: Omit<DailyDemandSnapshot, 'items'>;
   conventional: ScenarioMetrics;
   optimized: ScenarioMetrics;
   deltas: {
@@ -68,10 +89,125 @@ export function getDefaultSimulationParams(state: AppState): SimulationParams {
 }
 
 /**
+ * Builds a consistent, deduplicated Daily Demand Snapshot across:
+ *   1) Pending obligations (unscheduled requests, urgent queue, due households & active contracts)
+ *   2) Approved (Tasdiqlangan), Active (Jarayonda), and Proposed (Taklif) route stops
+ *   3) Completed non-DEMO operational route stops from the current operational day
+ *
+ * Guarantees that approving, starting, or completing a route NEVER drops points
+ * from total daily demand (e.g., 104 stays 104 when a 58-stop route is approved).
+ */
+export function buildDailyDemandSnapshot(
+  state: AppState,
+  includeScheduledHouseholds = true,
+  nowMs = Date.now()
+): DailyDemandSnapshot {
+  const byTarget = new Map<string, DailyDemandItem>();
+  const twentyFourHoursAgo = nowMs - 24 * 3600 * 1000;
+
+  // 1. Add stops from current-day Completed (non-DEMO), Active, Approved, and Proposed routes
+  // Precedence: Yakunlangan > Jarayonda > Tasdiqlangan > Kutilmoqda (never double-counted)
+  const relevantRoutes = state.routes.filter((r) => {
+    if (r.status === 'Tasdiqlangan' || r.status === 'Jarayonda' || r.status === 'Taklif') {
+      return true;
+    }
+    if (r.status === 'Yakunlangan' && r.source !== 'DEMO') {
+      const doneMs = Date.parse(r.completedAt ?? r.createdAt);
+      return Number.isNaN(doneMs) || doneMs >= twentyFourHoursAgo;
+    }
+    return false;
+  });
+
+  const stagePriority: Record<DailyDemandItem['stage'], number> = {
+    Kutilmoqda: 1,
+    Tasdiqlangan: 2,
+    Jarayonda: 3,
+    Yakunlangan: 4,
+  };
+
+  for (const route of relevantRoutes) {
+    for (const stop of route.stops) {
+      if (stop.status === 'Bajarilmadi') continue; // Preserved stops will be captured in pending/recovery
+      const key = `${stop.kind}:${stop.targetId}`;
+      const stage: DailyDemandItem['stage'] =
+        stop.status === 'Olindi' || stop.status === 'ChiqindiYoq' || route.status === 'Yakunlangan'
+          ? 'Yakunlangan'
+          : route.status === 'Jarayonda'
+            ? 'Jarayonda'
+            : route.status === 'Tasdiqlangan'
+              ? 'Tasdiqlangan'
+              : 'Kutilmoqda';
+
+      const candidate: DailyDemandItem = {
+        kind: stop.kind,
+        targetId: stop.targetId,
+        streetId: stop.streetId,
+        mahallaId: stop.mahallaId,
+        estimatedKg: stop.actualKg ?? stop.estimatedKg,
+        mandatoryDeadline: stop.mandatoryDeadline,
+        stage,
+      };
+
+      const existing = byTarget.get(key);
+      if (!existing || stagePriority[candidate.stage] > stagePriority[existing.stage]) {
+        byTarget.set(key, candidate);
+      }
+    }
+  }
+
+  // 2. Add all pending obligations not already present in active/approved/completed routes
+  const pending = buildPendingObligations(state, {
+    includeScheduledHouseholds,
+    nowMs,
+  });
+
+  for (const o of pending) {
+    const key = `${o.kind}:${o.targetId}`;
+    if (!byTarget.has(key)) {
+      byTarget.set(key, {
+        kind: o.kind,
+        targetId: o.targetId,
+        streetId: o.streetId,
+        mahallaId: o.mahallaId,
+        estimatedKg: o.estimatedKg,
+        mandatoryDeadline: o.mandatoryDeadline,
+        stage: 'Kutilmoqda',
+      });
+    }
+  }
+
+  const items = Array.from(byTarget.values()).sort(
+    (a, b) => Date.parse(a.mandatoryDeadline) - Date.parse(b.mandatoryDeadline)
+  );
+
+  let pendingCount = 0;
+  let approvedCount = 0;
+  let activeCount = 0;
+  let completedCount = 0;
+  for (const it of items) {
+    if (it.stage === 'Kutilmoqda') pendingCount += 1;
+    else if (it.stage === 'Tasdiqlangan') approvedCount += 1;
+    else if (it.stage === 'Jarayonda') activeCount += 1;
+    else completedCount += 1;
+  }
+
+  return {
+    items,
+    pendingCount,
+    approvedCount,
+    activeCount,
+    completedCount,
+    totalUniquePoints: items.length,
+    totalWeightKg: items.reduce((sum, i) => sum + i.estimatedKg, 0),
+  };
+}
+
+/**
  * Deterministic AI Route Comparison Simulator ("AI samaradorlik simulyatori"):
  * Compares conventional static street-by-street dispatching against OlibKet capacity-aware
- * multi-mahalla consolidation at STRICTLY EQUIVALENT SERVICE COVERAGE.
- * Never fabricates savings — returns exact deterministic deltas (including 0 or negative if inputs yield so).
+ * multi-mahalla consolidation at STRICTLY EQUIVALENT SERVICE COVERAGE, using identical
+ * demand snapshot, waste volumes, capacities, constraints, deadlines, and starting conditions.
+ * Never fabricates savings — all deltas are calculated dynamically from inputs.
  */
 export function runRouteComparisonSimulation(
   state: AppState,
@@ -91,40 +227,16 @@ export function runRouteComparisonSimulation(
 
   const streetMap = new Map(state.streets.map((s) => [s.id, s]));
   const analytics = computeAnalytics(state);
+  const snapshot = buildDailyDemandSnapshot(state, params.includeScheduledHouseholds);
 
-  // Use pending obligations; if dispatcher already scheduled them onto active/proposed routes,
-  // simulate against the full daily demand snapshot (pending + active/proposed stops) so
-  // the simulator always compares a realistic full operational day.
-  let rawObligations = buildPendingObligations(state, {
-    includeScheduledHouseholds: params.includeScheduledHouseholds,
-  }).map((o) => ({
+  const rawObligations = snapshot.items.map((o) => ({
     kind: o.kind,
     targetId: o.targetId,
     streetId: o.streetId,
     mahallaId: o.mahallaId,
+    mandatoryDeadline: o.mandatoryDeadline,
     estimatedKg: Math.round(o.estimatedKg * params.demandMultiplier),
   }));
-
-  if (rawObligations.length === 0) {
-    // Reconstruct active operational day stops from active/proposed routes so comparison stays meaningful
-    const seen = new Set<string>();
-    const activeStops = state.routes
-      .filter((r) => r.status === 'Taklif' || r.status === 'Tasdiqlangan' || r.status === 'Jarayonda')
-      .flatMap((r) => r.stops);
-
-    for (const s of activeStops) {
-      const key = `${s.kind}:${s.targetId}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      rawObligations.push({
-        kind: s.kind,
-        targetId: s.targetId,
-        streetId: s.streetId,
-        mahallaId: s.mahallaId,
-        estimatedKg: Math.round(s.estimatedKg * params.demandMultiplier),
-      });
-    }
-  }
 
   // Filter out individual stops that exceed vehicle capacity (would require Maxsus vehicle in both scenarios)
   const feasibleObligations = rawObligations.filter((o) => o.estimatedKg <= params.vehicleCapacityKg);
@@ -134,7 +246,7 @@ export function runRouteComparisonSimulation(
   const businessStopsServed = feasibleObligations.filter((o) => o.kind === 'biznes').length;
   const wasteCollectedKg = feasibleObligations.reduce((sum, o) => sum + o.estimatedKg, 0);
 
-  // Group obligations by street
+  // Group obligations by street (sorted identically by earliest deadline for both scenarios)
   const byStreet = new Map<string, typeof feasibleObligations>();
   for (const item of feasibleObligations) {
     if (!byStreet.has(item.streetId)) byStreet.set(item.streetId, []);
@@ -142,9 +254,7 @@ export function runRouteComparisonSimulation(
   }
 
   // --- SCENARIO 1: CONVENTIONAL DISPATCHING ---
-  // Fixed street-by-street runs without cross-mahalla consolidation or real-time payload balancing.
-  // Drivers return conservatively around ~75% capacity because street loads aren't pre-calculated,
-  // and each street is dispatched as an independent depot-to-street-to-landfill loop.
+  // Fixed street-by-street runs without cross-mahalla consolidation or pre-calculated payload balancing.
   const conventionalPracticalCap = Math.round(params.vehicleCapacityKg * 0.76);
   let convTrips = 0;
   let convDistanceKm = 0;
@@ -159,7 +269,6 @@ export function runRouteComparisonSimulation(
     for (const item of items) {
       if (tripLoad + item.estimatedKg > conventionalPracticalCap && tripStops > 0) {
         streetTrips += 1;
-        // Round trip to depot/landfill + intra-street stops + 15% unoptimized detour/empty search
         convDistanceKm += depotDist * 2.15 + tripStops * 0.19;
         tripLoad = item.estimatedKg;
         tripStops = 1;
@@ -191,8 +300,7 @@ export function runRouteComparisonSimulation(
   const convCo2 = Number((convFuelL * params.co2KgPerLiter).toFixed(2));
 
   // --- SCENARIO 2: OLIBKET AI OPTIMIZED DISPATCHING ---
-  // Capacity-aware deterministic bin-packing up to 98% capacity (strictly <= capacityKg),
-  // splitting oversized streets cleanly and consolidating lighter streets across mahallas on the same trip.
+  // Capacity-aware deterministic bin-packing strictly <= capacityKg with multi-street consolidation.
   let optTrips = 0;
   let optDistanceKm = 0;
   let bucketLoad = 0;
@@ -206,7 +314,6 @@ export function runRouteComparisonSimulation(
       const st = streetMap.get(sid);
       return acc + (st ? st.distanceFromDepotKm : 7);
     }, 0);
-    // Consolidated route visits multiple streets in one loop instead of returning to depot per street
     const effectiveLoopFactor = bucketStreetIds.size > 1 ? 1.18 : 1.45;
     optDistanceKm += streetsDist * effectiveLoopFactor + bucketStops * 0.14;
     bucketLoad = 0;
@@ -217,9 +324,7 @@ export function runRouteComparisonSimulation(
   for (const [streetId, items] of byStreet.entries()) {
     const streetTotalKg = items.reduce((s, i) => s + i.estimatedKg, 0);
     if (streetTotalKg > params.vehicleCapacityKg) {
-      // Flush current consolidated bucket first
       flushOptimizedTrip();
-      // Partition oversized street tightly up to vehicleCapacityKg
       let partLoad = 0;
       let partStops = 0;
       for (const item of items) {
@@ -301,8 +406,17 @@ export function runRouteComparisonSimulation(
     params,
     equivalentCoverageVerified:
       conventional.householdsServed === optimized.householdsServed &&
+      conventional.businessStopsServed === optimized.businessStopsServed &&
       conventional.wasteCollectedKg === optimized.wasteCollectedKg,
     totalDemandUnits: feasibleObligations.length,
+    demandSnapshot: {
+      pendingCount: snapshot.pendingCount,
+      approvedCount: snapshot.approvedCount,
+      activeCount: snapshot.activeCount,
+      completedCount: snapshot.completedCount,
+      totalUniquePoints: snapshot.totalUniquePoints,
+      totalWeightKg: snapshot.totalWeightKg,
+    },
     conventional,
     optimized,
     deltas: {
@@ -321,7 +435,7 @@ export function runRouteComparisonSimulation(
       demoBaselineFuelL: analytics.demoFuelConsumedL,
       forecastDemandKg: wasteCollectedKg,
       methodologyNote:
-        'Har ikki ssenariy aynan bir xil xonadon va biznes nuqtalarini qamrab oladi (teng qamrov). Hisob-kitoblar deterministik model (PROGNOZ) bo‘lib, haqiqiy o‘lchovlar (HAQIQIY) va tarixiy DEMO yozuvlardan alohida ko‘rsatiladi.',
+        'Kunlik talab kesimi (kutilayotgan + tasdiqlangan + faol + bugun yakunlangan nuqtalar, takrorlarsiz) har ikki ssenariy uchun bir xil qamrov, chiqindi hajmi, sig‘im va boshlang‘ich sharoitlarda hisoblanadi. Natijalar PROGNOZ bo‘lib, haqiqiy o‘lchovlar (HAQIQIY / HAYDOVCHI KIRITGAN / TASDIQLANGAN) va DEMO ma’lumotlardan qat’iy ajratilgan.',
     },
   };
 }

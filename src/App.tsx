@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import type { AppViewId } from './shared/types';
+import type { AppViewId, TerritoryId } from './shared/types';
 import { api, type StateEnvelope } from './lib/api';
 import { LandingPage } from './components/LandingPage';
 import { WorkspaceShell } from './components/WorkspaceShell';
@@ -19,6 +19,10 @@ import { WeighbridgePage } from './components/WeighbridgePage';
 import { EnterprisePage } from './components/EnterprisePage';
 import { TelegramMiniAppPage } from './components/TelegramMiniAppPage';
 import { GovIntegrationPage } from './components/GovIntegrationPage';
+import { CorporateRoiPage } from './components/CorporateRoiPage';
+import { BusinessModelPage } from './components/BusinessModelPage';
+import { PilotEvidencePage } from './components/PilotEvidencePage';
+import { HackathonDemoPage } from './components/HackathonDemoPage';
 
 const VALID_VIEWS: AppViewId[] = [
   'aholi',
@@ -37,6 +41,10 @@ const VALID_VIEWS: AppViewId[] = [
   'enterprise',
   'telegram',
   'gov-integration',
+  'roi-calculator',
+  'business-model',
+  'pilot-evidence',
+  'hackathon-demo',
 ];
 
 function readInitialView(): AppViewId | null {
@@ -62,6 +70,9 @@ export default function App() {
     setLoadError(null);
     try {
       const data = await api.getState();
+      if (!data?.state) {
+        throw new Error('Serverdan sessiya ma’lumotlari to‘liq kelmadi. Qayta urinib ko‘ring.');
+      }
       setEnvelope(data);
     } catch (err) {
       setLoadError(
@@ -101,6 +112,13 @@ export default function App() {
   }, []);
 
   const handleSync = useCallback((nextEnvelope: StateEnvelope, successText?: string) => {
+    if (!nextEnvelope?.state) {
+      setBanner({
+        type: 'error',
+        text: 'Server javobida sessiya holati topilmadi. Iltimos, sahifani yangilang.',
+      });
+      return;
+    }
     setEnvelope(nextEnvelope);
     if (successText) {
       setBanner({ type: 'success', text: successText });
@@ -115,15 +133,47 @@ export default function App() {
     setResetting(true);
     try {
       const next = await api.resetSession();
+      if (!next?.state) {
+        throw new Error('Demo sessiyani tiklashda to‘liq javob olinmadi.');
+      }
       setEnvelope(next);
       setBanner({
         type: 'success',
-        text: 'Demo sessiya ma’lumotlari boshlang‘ich holatga (2 mahalla, 4 ko‘cha, 300 xonadon) tiklandi.',
+        text:
+          next.state.territoryId === 'jizzax'
+            ? 'Jizzax sintetik DEMO sessiyasi boshlang‘ich holatga (2 mahalla, 4 ko‘cha, 180 xonadon) tiklandi.'
+            : 'Toshkent sintetik DEMO sessiyasi boshlang‘ich holatga (2 mahalla, 4 ko‘cha, 300 xonadon) tiklandi.',
       });
     } catch (err) {
       setBanner({
         type: 'error',
         text: err instanceof Error ? err.message : 'Demo bazani tiklashda xatolik.',
+      });
+    } finally {
+      setResetting(false);
+    }
+  };
+
+  const handleSwitchTerritory = async (territory: TerritoryId) => {
+    if (envelope?.state?.territoryId === territory) return;
+    setResetting(true);
+    try {
+      const next = await api.switchTerritory(territory);
+      if (!next?.state) {
+        throw new Error('Hudud ma’lumotlari to‘liq yuklanmadi.');
+      }
+      setEnvelope(next);
+      setBanner({
+        type: 'success',
+        text:
+          territory === 'jizzax'
+            ? 'Jizzax shahri sintetik DEMO pilot ssenariysi yuklandi (hech qanday tasdiqlanmagan kelishuvsiz sinov bazasi).'
+            : 'Toshkent (Chilonzor / Yunusobod) sintetik DEMO pilot ssenariysi yuklandi.',
+      });
+    } catch (err) {
+      setBanner({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Hududni almashtirishda xatolik.',
       });
     } finally {
       setResetting(false);
@@ -141,7 +191,7 @@ export default function App() {
     );
   }
 
-  if (loadError || !envelope) {
+  if (loadError || !envelope || !envelope.state) {
     return (
       <div className="min-h-screen bg-[#F7FAF8] flex items-center justify-center p-6">
         <div className="max-w-md w-full bg-white border border-red-200 rounded-xl p-6 text-center space-y-4">
@@ -175,6 +225,8 @@ export default function App() {
   return (
     <WorkspaceShell
       activeView={activeView}
+      territoryId={envelope.state?.territoryId ?? 'toshkent'}
+      onSwitchTerritory={handleSwitchTerritory}
       onSelectView={handleSelectView}
       onGoHome={handleGoHome}
       onResetDemo={handleResetDemo}
@@ -192,6 +244,7 @@ export default function App() {
       {activeView === 'dispetcher' && (
         <DispatcherDashboard
           state={envelope.state}
+          aiStatus={envelope.aiStatus}
           onSync={handleSync}
           onError={handleError}
           onOpenView={handleSelectView}
@@ -215,6 +268,7 @@ export default function App() {
         <AdminDashboard
           state={envelope.state}
           analytics={envelope.analytics}
+          onSwitchTerritory={handleSwitchTerritory}
           onSync={handleSync}
           onError={handleError}
         />
@@ -279,6 +333,22 @@ export default function App() {
           state={envelope.state}
           onSync={handleSync}
           onError={handleError}
+        />
+      )}
+      {activeView === 'roi-calculator' && <CorporateRoiPage state={envelope.state} />}
+      {activeView === 'business-model' && <BusinessModelPage />}
+      {activeView === 'pilot-evidence' && (
+        <PilotEvidencePage
+          state={envelope.state}
+          analytics={envelope.analytics}
+          onStateChange={(env) => handleSync(env)}
+        />
+      )}
+      {activeView === 'hackathon-demo' && (
+        <HackathonDemoPage
+          state={envelope.state}
+          onNavigate={handleSelectView}
+          onStateChange={(env) => handleSync(env)}
         />
       )}
     </WorkspaceShell>

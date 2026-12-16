@@ -17,6 +17,7 @@ import type {
   SpecialWasteOrder,
   Street,
   Tariff,
+  TerritoryId,
   Vehicle,
   VehicleMaintenanceRecord,
   WeighbridgeTicket,
@@ -893,6 +894,7 @@ export function createSeedState(sessionId: string, referenceTimeMs = Date.now())
 
   return {
     sessionId,
+    territoryId: 'toshkent',
     createdAt: nowIso,
     updatedAt: nowIso,
     legalComplianceConfig: {
@@ -913,6 +915,20 @@ export function createSeedState(sessionId: string, referenceTimeMs = Date.now())
     weighbridgeTickets,
     requests,
     complaints,
+    disputes: [],
+    auditLogs: [
+      {
+        id: 'aud-seed-01',
+        timestamp: nowIso,
+        actorRole: 'tizim',
+        action: 'SESSION_INIT',
+        entityType: 'hudud',
+        entityId: 'toshkent',
+        summaryUz:
+          'Toshkent sintetik DEMO sessiyasi yaratildi (2 mahalla, 4 ko‘cha, 300 xonadon). Haqiqiy mijoz ma’lumotlari yo‘q.',
+      },
+    ],
+    pilotInterviews: [],
     notifications,
     routes,
     urgentQueue: [],
@@ -926,3 +942,453 @@ export function createSeedState(sessionId: string, referenceTimeMs = Date.now())
     govSyncAudit: [],
   };
 }
+
+/**
+ * Optional customizable Jizzakh pilot territory scenario (100% synthetic DEMO dataset).
+ * Never claims official partnership with any Jizzakh organization unless verified.
+ */
+export function createJizzakhSeedState(
+  sessionId: string,
+  referenceTimeMs = Date.now()
+): AppState {
+  const base = createSeedState(sessionId, referenceTimeMs);
+  const nowIso = new Date(referenceTimeMs).toISOString();
+  const addHrs = (h: number) => new Date(referenceTimeMs + h * 3600 * 1000).toISOString();
+
+  const sanitationCompanies: SanitationCompany[] = [
+    {
+      id: 'cmp-jizzax-pilot-demo',
+      name: 'Jizzax Pilot Sanitar Operator (SINTETIK DEMO)',
+      district: 'Jizzax shahri',
+      licenseCode: 'JZX-DEMO-001',
+      slaTargetPercent: 95,
+      contactPhone: '+998 72 000 00 01 (DEMO)',
+      subscriptionPlan: 'Pilot',
+      monthlySaasFeeUzs: 4500000,
+      commercialFeePerSpecialOrderPercent: 7,
+      active: true,
+      source: 'DEMO',
+    },
+  ];
+
+  const mahallas: Mahalla[] = [
+    {
+      id: 'mah-jizzax-zilol',
+      name: 'Zilol MFY (Jizzax DEMO)',
+      district: 'Jizzax shahri',
+      city: 'Jizzax',
+      scheduleDays: 'Dushanba, Chorshanba, Juma',
+      sanitationCompanyId: 'cmp-jizzax-pilot-demo',
+      defaultServiceCategory: 'shahar_xonadon',
+      localScheduleIntervalDays: 2,
+      centerLat: 40.1215,
+      centerLng: 67.8442,
+      coordinateSource: 'SINTETIK_DEMO',
+      source: 'DEMO',
+    },
+    {
+      id: 'mah-jizzax-shodlik',
+      name: 'Shodlik MFY (Jizzax DEMO)',
+      district: 'Jizzax shahri',
+      city: 'Jizzax',
+      scheduleDays: 'Seshanba, Payshanba, Shanba',
+      sanitationCompanyId: 'cmp-jizzax-pilot-demo',
+      defaultServiceCategory: 'shahar_xonadon',
+      localScheduleIntervalDays: null,
+      centerLat: 40.1092,
+      centerLng: 67.8318,
+      coordinateSource: 'SINTETIK_DEMO',
+      source: 'DEMO',
+    },
+  ];
+
+  const streets: Street[] = [
+    {
+      id: 'str-jzx-sharof',
+      mahallaId: 'mah-jizzax-zilol',
+      name: 'Sh. Rashidov ko‘chasi (Jizzax DEMO)',
+      distanceFromDepotKm: 6.4,
+      collectionFrequencyPerWeek: 3,
+      coordinates: [
+        [40.119, 67.839],
+        [40.123, 67.847],
+        [40.126, 67.854],
+      ],
+      coordinateSource: 'SINTETIK_DEMO',
+      source: 'DEMO',
+    },
+    {
+      id: 'str-jzx-mustaqillik',
+      mahallaId: 'mah-jizzax-zilol',
+      name: 'Mustaqillik shoh ko‘chasi (Jizzax DEMO)',
+      distanceFromDepotKm: 7.2,
+      collectionFrequencyPerWeek: 3,
+      coordinates: [
+        [40.115, 67.842],
+        [40.118, 67.851],
+        [40.121, 67.859],
+      ],
+      coordinateSource: 'SINTETIK_DEMO',
+      source: 'DEMO',
+    },
+    {
+      id: 'str-jzx-navoiy',
+      mahallaId: 'mah-jizzax-shodlik',
+      name: 'A. Navoiy ko‘chasi (Jizzax DEMO)',
+      distanceFromDepotKm: 8.8,
+      collectionFrequencyPerWeek: 3,
+      coordinates: [
+        [40.106, 67.826],
+        [40.11, 67.833],
+        [40.113, 67.84],
+      ],
+      coordinateSource: 'SINTETIK_DEMO',
+      source: 'DEMO',
+    },
+    {
+      id: 'str-jzx-qaliyo',
+      mahallaId: 'mah-jizzax-shodlik',
+      name: 'Qaliyo yo‘li (Jizzax DEMO)',
+      distanceFromDepotKm: 10.5,
+      collectionFrequencyPerWeek: 2,
+      coordinates: [
+        [40.101, 67.822],
+        [40.105, 67.83],
+        [40.108, 67.837],
+      ],
+      coordinateSource: 'SINTETIK_DEMO',
+      source: 'DEMO',
+    },
+  ];
+
+  // Build 180 synthetic households (45 per street; Sh. Rashidov exceeds 3,200 kg to exercise splitting)
+  const households: Household[] = [];
+  streets.forEach((st, sIdx) => {
+    for (let i = 1; i <= 45; i++) {
+      const code = `JZX-${sIdx + 1}-${String(i).padStart(3, '0')}`;
+      const id = `hh-${st.id}-${String(i).padStart(3, '0')}`;
+      const firstName = FIRST_NAMES[(sIdx * 11 + i) % FIRST_NAMES.length];
+      const lastName = LAST_NAMES[(sIdx * 7 + i * 2) % LAST_NAMES.length];
+      const isOversizedStreet = st.id === 'str-jzx-sharof';
+      const avgWasteKg = isOversizedStreet ? 78 + (i % 15) : 48 + (i % 16);
+      const requiresPickup = isOversizedStreet ? i <= 44 : i <= 18;
+      const isOverdue = isOversizedStreet && i <= 12;
+      const serviceCategory: ServicePointCategory =
+        i % 15 === 0 ? 'shahar_punkt' : st.id === 'str-jzx-qaliyo' ? 'boshqa_xonadon' : 'shahar_xonadon';
+      const frac = i / 46;
+      const startPt = st.coordinates[0];
+      const endPt = st.coordinates[st.coordinates.length - 1];
+
+      households.push({
+        id,
+        code,
+        qrToken: generateHouseholdQrToken(code, id),
+        mahallaId: st.mahallaId,
+        streetId: st.id,
+        houseNumber: i,
+        ownerName: `${lastName} ${firstName}`,
+        phone: `+998 91 ${String(200 + sIdx * 10 + (i % 9)).padStart(3, '0')} ${String((i * 13) % 99).padStart(2, '0')} ${String((i * 7) % 99).padStart(2, '0')}`,
+        residentCount: 3 + (i % 4),
+        avgWasteKg,
+        serviceCategory,
+        localScheduleIntervalDays: st.mahallaId === 'mah-jizzax-zilol' ? 2 : null,
+        nextScheduledDate: new Date(referenceTimeMs).toISOString().slice(0, 10),
+        mandatoryDeadline: isOverdue ? addHrs(-6 - (i % 8)) : requiresPickup ? addHrs(8 + (i % 12)) : addHrs(48),
+        lastCollectedAt: isOverdue ? addHrs(-80) : addHrs(-30),
+        lastConfirmedAt: isOverdue ? addHrs(-80) : addHrs(-30),
+        requiresPickup,
+        lat: Number((startPt[0] + (endPt[0] - startPt[0]) * frac).toFixed(5)),
+        lng: Number((startPt[1] + (endPt[1] - startPt[1]) * frac).toFixed(5)),
+        coordinateSource: 'SINTETIK_DEMO',
+        source: 'DEMO',
+      });
+    }
+  });
+
+  const drivers: Driver[] = [
+    {
+      id: 'drv-jzx-1',
+      fullName: 'Dilshod Ergashev (DEMO)',
+      phone: '+998 91 501 11 01',
+      licenseCategory: 'C',
+      availability: 'Bosh',
+      assignedVehicleId: 'veh-jzx-pilot',
+      sanitationCompanyId: 'cmp-jizzax-pilot-demo',
+      source: 'DEMO',
+    },
+    {
+      id: 'drv-jzx-2',
+      fullName: 'Farhod Xolboyev (DEMO)',
+      phone: '+998 91 501 11 02',
+      licenseCategory: 'C',
+      availability: 'Bosh',
+      assignedVehicleId: 'veh-jzx-backup',
+      sanitationCompanyId: 'cmp-jizzax-pilot-demo',
+      source: 'DEMO',
+    },
+    {
+      id: 'drv-jzx-3',
+      fullName: 'Olimjon Jo‘rayev (DEMO)',
+      phone: '+998 91 501 11 03',
+      licenseCategory: 'CE',
+      availability: 'Bosh',
+      assignedVehicleId: 'veh-jzx-special',
+      sanitationCompanyId: 'cmp-jizzax-pilot-demo',
+      source: 'DEMO',
+    },
+  ];
+
+  const vehicles: Vehicle[] = [
+    {
+      id: 'veh-jzx-pilot',
+      plateNumber: '25 A 320 OK',
+      model: 'Isuzu NPR 75L (Jizzax Pilot DEMO)',
+      type: 'Maishiy',
+      capacityKg: 3200,
+      currentLoadKg: 0,
+      fuelConsumptionPer100Km: 18.5,
+      status: 'Faol',
+      assignedMahallaIds: ['mah-jizzax-zilol', 'mah-jizzax-shodlik'],
+      sanitationCompanyId: 'cmp-jizzax-pilot-demo',
+      driverId: 'drv-jzx-1',
+      isFull: false,
+      totalUnloadedKg: 6400,
+      mileageKm: 31200,
+      workingHours: 1120,
+      lastInspectionDate: addHrs(-24 * 60).slice(0, 10),
+      nextInspectionDueDate: addHrs(24 * 90).slice(0, 10),
+      nextServiceMileageKm: 35000,
+      maintenanceIntervalKm: 10000,
+      maintenanceIntervalHours: 250,
+      lastServiceWorkingHours: 980,
+      source: 'DEMO',
+    },
+    {
+      id: 'veh-jzx-backup',
+      plateNumber: '25 B 410 OK',
+      model: 'MAN TGL 12.220 (Jizzax Zaxira DEMO)',
+      type: 'Maishiy',
+      capacityKg: 3200,
+      currentLoadKg: 0,
+      fuelConsumptionPer100Km: 19.8,
+      status: 'Zaxira',
+      assignedMahallaIds: ['mah-jizzax-zilol', 'mah-jizzax-shodlik'],
+      sanitationCompanyId: 'cmp-jizzax-pilot-demo',
+      driverId: 'drv-jzx-2',
+      isFull: false,
+      totalUnloadedKg: 3100,
+      mileageKm: 44100,
+      workingHours: 1490,
+      lastInspectionDate: addHrs(-24 * 40).slice(0, 10),
+      nextInspectionDueDate: addHrs(24 * 120).slice(0, 10),
+      nextServiceMileageKm: 50000,
+      maintenanceIntervalKm: 10000,
+      maintenanceIntervalHours: 250,
+      lastServiceWorkingHours: 1360,
+      source: 'DEMO',
+    },
+    {
+      id: 'veh-jzx-special',
+      plateNumber: '25 C 770 OK',
+      model: 'KamAZ 53605 Maxsus (Jizzax DEMO)',
+      type: 'Maxsus',
+      capacityKg: 6500,
+      currentLoadKg: 0,
+      fuelConsumptionPer100Km: 28.0,
+      status: 'Faol',
+      assignedMahallaIds: ['mah-jizzax-zilol', 'mah-jizzax-shodlik'],
+      sanitationCompanyId: 'cmp-jizzax-pilot-demo',
+      driverId: 'drv-jzx-3',
+      isFull: false,
+      totalUnloadedKg: 11200,
+      mileageKm: 52800,
+      workingHours: 1840,
+      lastInspectionDate: addHrs(-24 * 35).slice(0, 10),
+      nextInspectionDueDate: addHrs(24 * 140).slice(0, 10),
+      nextServiceMileageKm: 60000,
+      maintenanceIntervalKm: 12000,
+      maintenanceIntervalHours: 300,
+      lastServiceWorkingHours: 1650,
+      source: 'DEMO',
+    },
+  ];
+
+  const disposalFacilities: DisposalFacility[] = [
+    {
+      id: 'fac-jizzax-poligon-demo',
+      name: 'Jizzax tumani chiqindi poligoni (SINTETIK DEMO)',
+      district: 'Sharof Rashidov tumani yo‘nalishi',
+      licenseCode: 'POL-JZX-DEMO',
+      weighbridgeModel: 'Elektron tarozi 40T (DEMO)',
+      authorized: true,
+      dailyCapacityTons: 160,
+      source: 'DEMO',
+    },
+  ];
+
+  const businesses: BusinessAccount[] = [
+    {
+      id: 'biz-jzx-yatt',
+      legalType: 'YATT',
+      name: 'YATT “Jizzax Nonvoyxonasi” (DEMO)',
+      stir: '309112233',
+      contactName: 'Tursunov Akmal (DEMO)',
+      phone: '+998 91 555 22 01',
+      mahallaId: 'mah-jizzax-zilol',
+      streetId: 'str-jzx-mustaqillik',
+      address: 'Zilol MFY, Mustaqillik shoh ko‘chasi, 14-uy (DEMO)',
+      createdAt: addHrs(-240),
+      source: 'DEMO',
+    },
+    {
+      id: 'biz-jzx-mchj',
+      legalType: 'MChJ',
+      name: '“Sangzor Savdo Markazi” MChJ (DEMO)',
+      stir: '309445566',
+      contactName: 'Sattorova Kamola (DEMO)',
+      phone: '+998 91 555 22 02',
+      mahallaId: 'mah-jizzax-shodlik',
+      streetId: 'str-jzx-navoiy',
+      address: 'Shodlik MFY, A. Navoiy ko‘chasi, 28-bino (DEMO)',
+      createdAt: addHrs(-200),
+      source: 'DEMO',
+    },
+  ];
+
+  const contracts: BusinessContract[] = [
+    {
+      id: 'cnt-jzx-1',
+      businessId: 'biz-jzx-yatt',
+      serviceFrequency: 'HarKuni',
+      estimatedPickupKg: 140,
+      monthlyTariffUzs: 480000,
+      status: 'Faol',
+      nextMandatoryDeadline: addHrs(6),
+      lastCollectedAt: addHrs(-22),
+      requiresPickup: true,
+      createdAt: addHrs(-240),
+      activatedAt: addHrs(-230),
+      source: 'DEMO',
+    },
+    {
+      id: 'cnt-jzx-2',
+      businessId: 'biz-jzx-mchj',
+      serviceFrequency: 'Haftada3Marta',
+      estimatedPickupKg: 260,
+      monthlyTariffUzs: 920000,
+      status: 'Faol',
+      nextMandatoryDeadline: addHrs(10),
+      lastCollectedAt: addHrs(-40),
+      requiresPickup: true,
+      createdAt: addHrs(-200),
+      activatedAt: addHrs(-195),
+      source: 'DEMO',
+    },
+  ];
+
+  const requests: CollectionRequest[] = [
+    {
+      id: 'req-jzx-demo-1',
+      householdId: households[0].id,
+      mahallaId: households[0].mahallaId,
+      streetId: households[0].streetId,
+      estimatedKg: 85,
+      quantityLabel: 'Katta hajm (~85 kg)',
+      notes: 'Zilol MFY sintetik pilot so‘rovi',
+      status: 'Kutilmoqda',
+      mandatoryDeadline: households[0].mandatoryDeadline,
+      createdAt: addHrs(-2),
+      source: 'DEMO',
+    },
+  ];
+
+  const specialOrders: SpecialWasteOrder[] = [
+    {
+      id: 'sp-jzx-demo-1',
+      requesterType: 'Biznes',
+      requesterId: 'biz-jzx-mchj',
+      requesterName: '“Sangzor Savdo Markazi” MChJ (DEMO)',
+      address: 'Shodlik MFY, A. Navoiy ko‘chasi, 28-bino (DEMO)',
+      mahallaId: 'mah-jizzax-shodlik',
+      wasteType: 'Qurilish',
+      description: 'Do‘kon ta’miridan chiqqan 1 400 kg g‘isht va gipsokarton qoldiqlari (DEMO)',
+      estimatedKg: 1400,
+      quotedPriceUzs: null,
+      status: 'Yangi',
+      createdAt: addHrs(-3),
+      source: 'DEMO',
+    },
+  ];
+
+  return {
+    ...base,
+    territoryId: 'jizzax',
+    sanitationCompanies,
+    enterpriseStaff: [
+      {
+        id: 'stf-jzx-1',
+        companyId: 'cmp-jizzax-pilot-demo',
+        fullName: 'Jizzax Pilot Dispetcheri (DEMO)',
+        contact: 'dispatch.jizzax@demo.local',
+        role: 'Dispetcher',
+        status: 'Faol',
+        inviteCode: 'OLK-JZX-DEMO1',
+        invitedAt: addHrs(-48),
+        source: 'DEMO',
+      },
+    ],
+    mahallas,
+    streets,
+    households,
+    vehicles,
+    maintenanceRecords: [],
+    drivers,
+    driverTelemetry: {},
+    disposalFacilities,
+    weighbridgeTickets: [],
+    requests,
+    complaints: [],
+    disputes: [],
+    auditLogs: [
+      {
+        id: 'aud-jzx-init',
+        timestamp: nowIso,
+        actorRole: 'tizim',
+        action: 'TERRITORY_SWITCH',
+        entityType: 'hudud',
+        entityId: 'jizzax',
+        summaryUz:
+          'Jizzax pilot sintetik DEMO hududi faollashtirildi (2 mahalla, 4 ko‘cha, 180 xonadon). Barcha koordinata va tashkilotlar SINTETIK DEMO bo‘lib, rasmiy hamkorlik da’vo qilinmaydi.',
+      },
+    ],
+    pilotInterviews: [],
+    notifications: [
+      {
+        id: 'ntf-jzx-01',
+        targetRole: 'dispetcher',
+        title: 'Jizzax pilot hududi faol (SINTETIK DEMO)',
+        message:
+          'Sh. Rashidov ko‘chasidagi jami talab 3 200 kg pilot mashina sig‘imidan yuqori — Aqlli rejalashtirish uni bosqichli reyslarga ajratadi.',
+        createdAt: nowIso,
+        read: false,
+      },
+    ],
+    routes: [],
+    urgentQueue: [],
+    businesses,
+    contracts,
+    specialOrders,
+  };
+}
+
+export function createSeedStateForTerritory(
+  sessionId: string,
+  territory: TerritoryId = 'toshkent',
+  referenceTimeMs = Date.now()
+): AppState {
+  if (territory === 'jizzax') {
+    return createJizzakhSeedState(sessionId, referenceTimeMs);
+  }
+  return createSeedState(sessionId, referenceTimeMs);
+}
+

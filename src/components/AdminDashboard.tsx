@@ -1,6 +1,6 @@
 import { useMemo, useState, type FormEvent } from 'react';
-import { BarChart3, Building2, MapPin, ShieldCheck, Truck } from 'lucide-react';
-import type { AppState } from '../shared/types';
+import { BarChart3, Building2, Download, History, Lock, MapPin, ShieldCheck, Truck } from 'lucide-react';
+import type { AppState, TerritoryId } from '../shared/types';
 import type { AnalyticsSnapshot } from '../shared/analytics';
 import { api, type StateEnvelope } from '../lib/api';
 import {
@@ -21,13 +21,20 @@ import {
 interface AdminDashboardProps {
   state: AppState;
   analytics: AnalyticsSnapshot;
+  onSwitchTerritory?: (territory: TerritoryId) => Promise<void>;
   onSync: (env: StateEnvelope, message?: string) => void;
   onError: (msg: string) => void;
 }
 
-type AdminTab = 'analytics' | 'territory' | 'fleet' | 'business' | 'tariffs';
+type AdminTab = 'analytics' | 'territory' | 'fleet' | 'business' | 'tariffs' | 'security';
 
-export function AdminDashboard({ state, analytics, onSync, onError }: AdminDashboardProps) {
+export function AdminDashboard({
+  state,
+  analytics,
+  onSwitchTerritory,
+  onSync,
+  onError,
+}: AdminDashboardProps) {
   const [activeTab, setActiveTab] = useState<AdminTab>('analytics');
   const [busyId, setBusyId] = useState<string | null>(null);
 
@@ -215,6 +222,7 @@ export function AdminDashboard({ state, analytics, onSync, onError }: AdminDashb
           { id: 'fleet' as const, label: `Texnika va haydovchilar (${state.vehicles.length})` },
           { id: 'business' as const, label: `Biznes va shikoyatlar (${state.contracts.length})` },
           { id: 'tariffs' as const, label: `Tariflar (${state.tariffs.length})` },
+          { id: 'security' as const, label: `Xavfsizlik va Audit (${(state.auditLogs ?? []).length})` },
         ].map((tab) => (
           <button
             key={tab.id}
@@ -824,6 +832,163 @@ export function AdminDashboard({ state, analytics, onSync, onError }: AdminDashb
             ))}
           </div>
         </section>
+      )}
+
+      {activeTab === 'security' && (
+        <div className="space-y-6">
+          {/* Territory Switcher + Backup Export */}
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+            <section className="bg-white border border-[#DCE7E0] rounded-xl p-5 space-y-3 text-xs">
+              <div className="flex items-center gap-2">
+                <MapPin className="w-4 h-4 text-[#15803D]" aria-hidden="true" />
+                <h2 className="font-display text-base font-bold text-[#0F1F17]">
+                  Pilot sinov hududi (SINTETIK DEMO)
+                </h2>
+              </div>
+              <p className="text-[#42584C]">
+                Toshkent asosiy sinov bazasini saqlagan holda Jizzax shahri pilot ssenariysiga o‘ting. Ikkala hudud ham sintetik DEMO bo‘lib, hech qanday tasdiqlanmagan hamkorlikni da’vo qilmaydi.
+              </p>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => void onSwitchTerritory?.('toshkent')}
+                  className={`px-4 py-2 text-xs font-semibold rounded-lg border cursor-pointer ${
+                    state.territoryId === 'toshkent'
+                      ? 'bg-[#15803D] text-white border-[#15803D]'
+                      : 'bg-white text-[#374B40] border-[#DCE7E0] hover:bg-[#ECFDF3]'
+                  }`}
+                >
+                  Toshkent (300 xonadon · DEMO)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void onSwitchTerritory?.('jizzax')}
+                  className={`px-4 py-2 text-xs font-semibold rounded-lg border cursor-pointer ${
+                    state.territoryId === 'jizzax'
+                      ? 'bg-[#15803D] text-white border-[#15803D]'
+                      : 'bg-white text-[#374B40] border-[#DCE7E0] hover:bg-[#ECFDF3]'
+                  }`}
+                >
+                  Jizzax pilot (180 xonadon · DEMO)
+                </button>
+              </div>
+            </section>
+
+            <section className="bg-white border border-[#DCE7E0] rounded-xl p-5 space-y-3 text-xs">
+              <div className="flex items-center gap-2">
+                <Download className="w-4 h-4 text-[#15803D]" aria-hidden="true" />
+                <h2 className="font-display text-base font-bold text-[#0F1F17]">
+                  Zaxira nusxa va tiklash (Backup Export)
+                </h2>
+              </div>
+              <p className="text-[#42584C]">
+                Joriy izolyatsiya qilingan sessiyaning to‘liq holatini, marshrutlarni, nizolarni va audit jurnalini JSON formatida zaxira nusxa sifatida yuklab oling.
+              </p>
+              <a
+                href={api.backupDownloadUrl()}
+                download
+                className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-[#15803D] hover:bg-[#166534] rounded-lg"
+              >
+                <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>JSON zaxira nusxasini yuklab olish</span>
+              </a>
+            </section>
+          </div>
+
+          {/* DEMO vs Production Security Readiness Matrix */}
+          <section className="bg-white border border-[#DCE7E0] rounded-xl p-5 space-y-3">
+            <div className="flex items-center gap-2">
+              <Lock className="w-4 h-4 text-[#15803D]" aria-hidden="true" />
+              <h2 className="font-display text-base font-bold text-[#0F1F17]">
+                Xavfsizlik va ishlab chiqarish (Production) tayyorlik matritsasi
+              </h2>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="bg-[#F7FAF8] text-[#526B5D] border-b border-[#E7F0EA]">
+                  <tr>
+                    <th className="py-2 px-3 font-medium">Xavfsizlik qatlami</th>
+                    <th className="py-2 px-3 font-medium">Joriy DEMO holati</th>
+                    <th className="py-2 px-3 font-medium">Production (Real joriy etish) talabi</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#E7F0EA]">
+                  <tr>
+                    <td className="py-2.5 px-3 font-semibold text-[#0F1F17]">Sessiya va rol almashuvi (RBAC)</td>
+                    <td className="py-2.5 px-3 text-emerald-700">Faol: HttpOnly cookie + CSRF sarlavhasi, email/parolsiz izolyatsiyalangan 5 rol</td>
+                    <td className="py-2.5 px-3 text-[#42584C]">JWT/OAuth2 + OneID / SMS OTP, korxona va xonadon darajasida majburiy RBAC</td>
+                  </tr>
+                  <tr>
+                    <td className="py-2.5 px-3 font-semibold text-[#0F1F17]">Ma’lumot izolyatsiyasi</td>
+                    <td className="py-2.5 px-3 text-emerald-700">Faol: Har bir brauzer sessiyasi alohida fayl, haqiqiy fuqarolar PII ma’lumoti yo‘q</td>
+                    <td className="py-2.5 px-3 text-[#42584C]">PostgreSQL Row-Level Security (RLS), korxona/mahalla bo‘yicha qat’iy ajratish</td>
+                  </tr>
+                  <tr>
+                    <td className="py-2.5 px-3 font-semibold text-[#0F1F17]">Hududiy admin nazorati</td>
+                    <td className="py-2.5 px-3 text-emerald-700">Faol: /api/regional/overview server sarlavhasi tekshiruvi bilan himoyalangan</td>
+                    <td className="py-2.5 px-3 text-[#42584C]">Davlat vakolatli kaliti va IP/mTLS cheklovi</td>
+                  </tr>
+                  <tr>
+                    <td className="py-2.5 px-3 font-semibold text-[#0F1F17]">Ma’lumotlar bazasi va zaxira</td>
+                    <td className="py-2.5 px-3 text-amber-700">JSON fayl sessiya + JSON zaxira eksporti (DEMO)</td>
+                    <td className="py-2.5 px-3 text-[#42584C]">Managed PostgreSQL + avtomatik kunlik PITR zaxira + sxema migratsiyasi</td>
+                  </tr>
+                  <tr>
+                    <td className="py-2.5 px-3 font-semibold text-[#0F1F17]">Audit jurnali (Audit Trail)</td>
+                    <td className="py-2.5 px-3 text-emerald-700">Faol: Barcha muhim maqom o‘zgarishlari vaqt belgisi bilan yoziladi</td>
+                    <td className="py-2.5 px-3 text-[#42584C]">O‘zgartirib bo‘lmaydigan (append-only) SIEM/Cloud Logging arxivi</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </section>
+
+          {/* Live Audit Trail */}
+          <section className="bg-white border border-[#DCE7E0] rounded-xl p-5 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <History className="w-4 h-4 text-[#15803D]" aria-hidden="true" />
+                <h2 className="font-display text-base font-bold text-[#0F1F17]">
+                  Vaqt belgili audit jurnali ({(state.auditLogs ?? []).length} ta yozuv)
+                </h2>
+              </div>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="bg-[#F7FAF8] text-[#526B5D] border-b border-[#E7F0EA]">
+                  <tr>
+                    <th className="py-2 px-3 font-medium">Vaqt</th>
+                    <th className="py-2 px-3 font-medium">Ishtirokchi</th>
+                    <th className="py-2 px-3 font-medium">Amal</th>
+                    <th className="py-2 px-3 font-medium">O‘zgarish</th>
+                    <th className="py-2 px-3 font-medium">Tafsilot</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#E7F0EA]">
+                  {(state.auditLogs ?? []).slice(0, 30).map((log) => (
+                    <tr key={log.id} className="hover:bg-[#FAFCFB]">
+                      <td className="py-2 px-3 font-mono whitespace-nowrap text-[#526B5D]">
+                        {formatDateTime(log.timestamp)}
+                      </td>
+                      <td className="py-2 px-3 font-medium text-[#0F1F17] whitespace-nowrap">
+                        {log.actorRole} · {log.entityType}
+                      </td>
+                      <td className="py-2 px-3 font-mono text-[11px] text-[#14532D] whitespace-nowrap">
+                        {log.action}
+                      </td>
+                      <td className="py-2 px-3 font-mono text-[11px] whitespace-nowrap text-[#42584C]">
+                        {log.previousStatus || log.newStatus
+                          ? `${log.previousStatus ?? '—'} → ${log.newStatus ?? '—'}`
+                          : '—'}
+                      </td>
+                      <td className="py-2 px-3 text-[#374B40]">{log.summaryUz}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </section>
+        </div>
       )}
     </div>
   );

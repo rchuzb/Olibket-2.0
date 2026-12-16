@@ -9,6 +9,8 @@ import type {
   AppState,
   CopilotMessage,
   CopilotProposalAction,
+  GeminiAiStatus,
+  GeminiOperatingMode,
   RoutePlan,
   WasteClassificationResult,
   WastePhotoCategory,
@@ -22,6 +24,191 @@ import {
 import { runRouteComparisonSimulation } from '../src/shared/simulator.ts';
 import { computeWasteForecasts } from '../src/shared/forecast.ts';
 import { computeEnvironmentalImpact } from '../src/shared/environment.ts';
+
+export const SUPPORTED_GEMINI_MODELS = [
+  { id: 'gemini-4-hydrogen', labelUz: 'Gemini 4 Hydrogen (Standart tezkor)' },
+  { id: 'gemini-3.5-flash-lite', labelUz: 'Gemini 3.5 Flash Lite (Yuqori kvota · zaxira)' },
+] as const;
+
+type SupportedModelId = (typeof SUPPORTED_GEMINI_MODELS)[number]['id'];
+
+interface CacheEntry<T> {
+  value: T;
+  expiresAt: number;
+}
+
+const CACHE_TTL_MS = 60_000;
+const MAX_CACHE_ENTRIES = 60;
+
+const geminiRuntime = {
+  activeModel: 'gemini-4-hydrogen' as SupportedModelId,
+  cacheEnabled: true,
+  cache: new Map<string, CacheEntry<unknown>>(),
+  inFlight: new Map<string, Promise<unknown>>(),
+  cacheHits: 0,
+  dedupedRequests: 0,
+  geminiSuccessCount: 0,
+  fallbackCount: 0,
+  rateLimit429Count: 0,
+  lastSuccessAt: null as string | null,
+  lastErrorAt: null as string | null,
+  lastErrorMessageUz: null as string | null,
+  lastErrorWas429: false,
+};
+
+export function getGeminiOperationalStatus(): GeminiAiStatus {
+  const configured = Boolean(getClient());
+  let mode: GeminiOperatingMode = 'DETERMINISTIK_ZAXIRA';
+  if (configured) {
+    const recentErrorMs = geminiRuntime.lastErrorAt ? Date.parse(geminiRuntime.lastErrorAt) : 0;
+    const recentSuccessMs = geminiRuntime.lastSuccessAt ? Date.parse(geminiRuntime.lastSuccessAt) : 0;
+    if (
+      geminiRuntime.lastErrorWas429 &&
+      recentErrorMs > recentSuccessMs &&
+      Date.now() - recentErrorMs < 90_000
+    ) {
+      mode = 'KVOTA_CHEKLANGAN';
+    } else if (recentErrorMs > recentSuccessMs && Date.now() - recentErrorMs < 60_000) {
+      mode = 'DETERMINISTIK_ZAXIRA';
+    } else {
+      mode = 'GEMINI_FAOL';
+    }
+  }
+  return {
+    configured,
+    activeModel: geminiRuntime.activeModel,
+    supportedModels: SUPPORTED_GEMINI_MODELS.map((m) => ({ ...m })),
+    mode,
+    cacheEnabled: geminiRuntime.cacheEnabled,
+    cacheEntries: geminiRuntime.cache.size,
+    cacheHits: geminiRuntime.cacheHits,
+    dedupedRequests: geminiRuntime.dedupedRequests,
+    geminiSuccessCount: geminiRuntime.geminiSuccessCount,
+    fallbackCount: geminiRuntime.fallbackCount,
+    rateLimit429Count: geminiRuntime.rateLimit429Count,
+    lastSuccessAt: geminiRuntime.lastSuccessAt,
+    lastErrorAt: geminiRuntime.lastErrorAt,
+    lastErrorMessageUz: geminiRuntime.lastErrorMessageUz,
+  };
+}
+
+export function updateGeminiConfig(params: {
+  activeModel?: string;
+  cacheEnabled?: boolean;
+  clearCache?: boolean;
+}): GeminiAiStatus {
+  if (
+    params.activeModel &&
+    SUPPORTED_GEMINI_MODELS.some((m) => m.id === params.activeModel)
+  ) {
+    geminiRuntime.activeModel = params.activeModel as SupportedModelId;
+  }
+  if (typeof params.cacheEnabled === 'boolean') {
+    geminiRuntime.cacheEnabled = params.cacheEnabled;
+  }
+  if (params.clearCache) {
+    geminiRuntime.cache.clear();
+  }
+  return getGeminiOperationalStatus();
+}
+
+function recordGeminiSuccess(): void {
+  geminiRuntime.geminiSuccessCount += 1;
+  geminiRuntime.lastSuccessAt = new Date().toISOString();
+  geminiRuntime.lastErrorWas429 = false;
+}
+
+function recordGeminiFailure(err: unknown, formattedUz: string): void {
+  const rawMsg = err instanceof Error ? err.message : String(err);
+  const is429 = rawMsg.includes('429') || rawMsg.includes('RESOURCE_EXHAUSTED');
+  if (is429) {
+    geminiRuntime.rateLimit429Count += 1;
+  }
+  geminiRuntime.fallbackCount += 1;
+  geminiRuntime.lastErrorAt = new Date().toISOString();
+  geminiRuntime.lastErrorMessageUz = formattedUz;
+  geminiRuntime.lastErrorWas429 = is429;
+}
+
+function getCache<T>(key: string): T | null {
+  if (!geminiRuntime.cacheEnabled) return null;
+  const entry = geminiRuntime.cache.get(key);
+  if (!entry) return null;
+  if (Date.now() > entry.expiresAt) {
+    geminiRuntime.cache.delete(key);
+    return null;
+  }
+  geminiRuntime.cacheHits += 1;
+  return entry.value as T;
+}
+
+function setCache<T>(key: string, value: T): void {
+  if (!geminiRuntime.cacheEnabled) return;
+  if (geminiRuntime.cache.size >= MAX_CACHE_ENTRIES) {
+    const oldestKey = geminiRuntime.cache.keys().next().value;
+    if (oldestKey) geminiRuntime.cache.delete(oldestKey);
+  }
+  geminiRuntime.cache.set(key, { value, expiresAt: Date.now() + CACHE_TTL_MS });
+}
+
+async function withDeduplication<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const existing = geminiRuntime.inFlight.get(key) as Promise<T> | undefined;
+  if (existing) {
+    geminiRuntime.dedupedRequests += 1;
+    return existing;
+  }
+  const promise = fn().finally(() => {
+    geminiRuntime.inFlight.delete(key);
+  });
+  geminiRuntime.inFlight.set(key, promise);
+  return promise;
+}
+
+/**
+ * Bounded exponential backoff with automatic 429 fallback to secondary supported model.
+ */
+export async function executeWithBoundedBackoff<T>(
+  runner: (modelId: SupportedModelId, attempt: number) => Promise<T>,
+  options: { maxAttempts?: number; baseDelayMs?: number } = {}
+): Promise<T> {
+  const maxAttempts = Math.max(1, Math.min(3, options.maxAttempts ?? 3));
+  const baseDelayMs = options.baseDelayMs ?? 450;
+  let currentModel: SupportedModelId = geminiRuntime.activeModel;
+  let lastErr: unknown = null;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const res = await runner(currentModel, attempt);
+      recordGeminiSuccess();
+      return res;
+    } catch (err) {
+      lastErr = err;
+      const raw = err instanceof Error ? err.message : String(err);
+      const is429 = raw.includes('429') || raw.includes('RESOURCE_EXHAUSTED');
+      const isTransient =
+        is429 ||
+        raw.includes('503') ||
+        raw.includes('UNAVAILABLE') ||
+        raw.includes('TIMEOUT') ||
+        raw.includes('ECONNRESET');
+
+      if (!isTransient || attempt >= maxAttempts) {
+        break;
+      }
+
+      // On 429 rate-limit, automatically step down to high-quota supported model on next retry
+      if (is429 && currentModel === 'gemini-4-hydrogen') {
+        currentModel = 'gemini-3.5-flash-lite';
+      }
+
+      const jitter = Math.floor(Math.random() * 180);
+      const delayMs = Math.min(2500, baseDelayMs * Math.pow(2, attempt - 1) + jitter);
+      await new Promise((r) => setTimeout(r, delayMs));
+    }
+  }
+
+  throw lastErr;
+}
 
 export interface GeminiPlanInsights {
   ok: true;
@@ -141,53 +328,61 @@ export async function analyzeDispatchPlanWithGemini(
     proposedRoutes: routeSummary,
   };
 
-  const maxAttempts = 1;
-  let lastError: unknown = null;
+  const cacheKey = `plan:${geminiRuntime.activeModel}:${state.territoryId}:${state.requests.length}:${plan.proposedRoutes.map((r) => `${r.code}:${r.totalEstimatedKg}`).join('|')}`;
+  const cached = getCache<GeminiPlanInsights>(cacheKey);
+  if (cached) {
+    return cached;
+  }
 
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+  return withDeduplication<GeminiPlanResult>(cacheKey, async () => {
     try {
-      const response = await Promise.race([
-        ai.models.generateContent({
-          model: 'gemini-4-hydrogen',
-          contents: `Quyidagi OlibKet chiqindi logistikasi real holati va deterministik reja ma’lumotlarini tahlil qiling va o‘zbek lotin alifbosida aniq, amaliy dispetcher xulosasini JSON shaklida bering:\n${JSON.stringify(promptPayload)}`,
-          config: {
-            systemInstruction:
-              'Siz O‘zbekistonning OlibKet chiqindi yig‘ish va logistika platformasi uchun AI dispetcher yordamchisisiz. Barcha javoblar faqat o‘zbek lotin alifbosida, aniq raqamlar (kg, L, mashina raqami, ko‘cha nomi) bilan, qisqa va professional tilda bo‘lishi shart. Hech qachon sig‘imdan oshishni tavsiya qilmang. Agar ko‘cha bir nechta reysga bo‘lingan bo‘lsa, yuk tushirish ketma-ketligini alohida ta’kidlang.',
-            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-            responseMimeType: 'application/json',
-            responseSchema: {
-              type: Type.OBJECT,
-              properties: {
-                headline: { type: Type.STRING },
-                summary: { type: Type.STRING },
-                efficiencyTip: { type: Type.STRING },
-                riskAlerts: { type: Type.ARRAY, items: { type: Type.STRING } },
-                routeNotes: {
-                  type: Type.ARRAY,
-                  items: {
-                    type: Type.OBJECT,
-                    properties: {
-                      routeCode: { type: Type.STRING },
-                      rationale: { type: Type.STRING },
+      const parsed = await executeWithBoundedBackoff(async (modelId) => {
+        const response = await Promise.race([
+          ai.models.generateContent({
+            model: modelId,
+            contents: `Quyidagi OlibKet chiqindi logistikasi real holati va deterministik reja ma’lumotlarini tahlil qiling va o‘zbek lotin alifbosida aniq, amaliy dispetcher xulosasini JSON shaklida bering:\n${JSON.stringify(promptPayload)}`,
+            config: {
+              systemInstruction:
+                'Siz O‘zbekistonning OlibKet chiqindi yig‘ish va logistika platformasi uchun AI dispetcher yordamchisisiz. Barcha javoblar faqat o‘zbek lotin alifbosida, aniq raqamlar (kg, L, mashina raqami, ko‘cha nomi) bilan, qisqa va professional tilda bo‘lishi shart. Hech qachon sig‘imdan oshishni tavsiya qilmang. Agar ko‘cha bir nechta reysga bo‘lingan bo‘lsa, yuk tushirish ketma-ketligini alohida ta’kidlang.',
+              thinkingConfig:
+                modelId === 'gemini-4-hydrogen'
+                  ? { thinkingLevel: ThinkingLevel.LOW }
+                  : undefined,
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  headline: { type: Type.STRING },
+                  summary: { type: Type.STRING },
+                  efficiencyTip: { type: Type.STRING },
+                  riskAlerts: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  routeNotes: {
+                    type: Type.ARRAY,
+                    items: {
+                      type: Type.OBJECT,
+                      properties: {
+                        routeCode: { type: Type.STRING },
+                        rationale: { type: Type.STRING },
+                      },
                     },
                   },
                 },
               },
             },
-          },
-        }),
-        new Promise<never>((_, reject) =>
-          setTimeout(() => reject(new Error('TIMEOUT_503')), 12000)
-        ),
-      ]);
+          }),
+          new Promise<never>((_, reject) =>
+            setTimeout(() => reject(new Error('TIMEOUT_503')), 9000)
+          ),
+        ]);
 
-      const rawText = (response.text ?? '').trim();
-      if (!rawText) {
-        return { ok: false, errorMessage: 'Gemini modeli bo‘sh javob qaytardi.' };
-      }
+        const rawText = (response.text ?? '').trim();
+        if (!rawText) {
+          throw new Error('EMPTY_RESPONSE');
+        }
+        return JSON.parse(rawText) as Partial<GeminiPlanInsights>;
+      });
 
-      const parsed = JSON.parse(rawText) as Partial<GeminiPlanInsights>;
-      return {
+      const insight: GeminiPlanInsights = {
         ok: true,
         headline: parsed.headline || 'AI dispetcher marshrut rejasi tayyor',
         summary:
@@ -199,19 +394,14 @@ export async function analyzeDispatchPlanWithGemini(
         riskAlerts: Array.isArray(parsed.riskAlerts) ? parsed.riskAlerts.slice(0, 4) : [],
         routeNotes: Array.isArray(parsed.routeNotes) ? parsed.routeNotes : [],
       };
+      setCache(cacheKey, insight);
+      return insight;
     } catch (err) {
-      lastError = err;
-      const msg = err instanceof Error ? err.message : String(err);
-      const isTransient = msg.includes('503') || msg.includes('UNAVAILABLE');
-      if (isTransient && attempt < maxAttempts) {
-        await new Promise((r) => setTimeout(r, 600));
-        continue;
-      }
-      break;
+      const formatted = formatGeminiError(err);
+      recordGeminiFailure(err, formatted);
+      return { ok: false, errorMessage: formatted };
     }
-  }
-
-  return { ok: false, errorMessage: formatGeminiError(lastError) };
+  });
 }
 
 // ============================================================================
@@ -582,107 +772,135 @@ export async function runVirtualDispatcherCopilot(
   const tools = [{ functionDeclarations: COPILOT_TOOL_DECLARATIONS }];
   const toolsCalled: string[] = [];
 
-  try {
-    const turn1 = await Promise.race([
-      ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: [{ role: 'user', parts: [{ text: userMessage }] }],
-        config: {
-          systemInstruction,
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          tools,
-          toolConfig: {
-            functionCallingConfig: {
-              mode: FunctionCallingConfigMode.ANY,
-            },
-          },
-        },
-      }),
-      new Promise<never>((_, reject) =>
-        setTimeout(() => reject(new Error('TIMEOUT_503')), 12000)
-      ),
-    ]);
+  const normalizedPrompt = userMessage.trim().toLowerCase();
+  const stateFingerprint = `${state.territoryId}:${state.requests.length}:${state.routes.length}:${state.urgentQueue.length}:${state.updatedAt.slice(0, 16)}`;
+  const cacheKey = `copilot:${geminiRuntime.activeModel}:${stateFingerprint}:${normalizedPrompt}`;
+  const cached = getCache<CopilotMessage>(cacheKey);
+  if (cached) {
+    return {
+      ...cached,
+      id: `cpl-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+      createdAt: new Date().toISOString(),
+    };
+  }
 
-    const functionCalls = turn1.functionCalls;
-    let finalText = (turn1.text ?? '').trim();
+  return withDeduplication<CopilotMessage>(cacheKey, async () => {
+    try {
+      const { finalText, called } = await executeWithBoundedBackoff(async (modelId) => {
+        const localCalled: string[] = [];
+        const thinkingCfg =
+          modelId === 'gemini-4-hydrogen'
+            ? { thinkingLevel: ThinkingLevel.LOW }
+            : undefined;
 
-    if (functionCalls && functionCalls.length > 0) {
-      const previousContent = turn1.candidates?.[0]?.content;
-      const responseParts = functionCalls.map((fc) => {
-        const name = fc.name ?? 'analyzeDemandAndOverdue';
-        toolsCalled.push(name);
-        const result = executeCopilotTool(
-          name,
-          (fc.args as Record<string, unknown>) ?? {},
-          state
-        );
-        return {
-          functionResponse: {
-            id: fc.id,
-            name,
-            response: { result },
-          },
-        };
-      });
-
-      const contentsTurn2 = [
-        { role: 'user' as const, parts: [{ text: userMessage }] },
-        ...(previousContent ? [previousContent] : []),
-        { role: 'user' as const, parts: responseParts },
-      ];
-
-      const turn2 = await Promise.race([
-        ai.models.generateContent({
-          model: 'gemini-4-hydrogen',
-          contents: contentsTurn2,
-          config: {
-            systemInstruction,
-            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-            tools,
-            toolConfig: {
-              functionCallingConfig: {
-                mode: FunctionCallingConfigMode.NONE,
+        const turn1 = await Promise.race([
+          ai.models.generateContent({
+            model: modelId,
+            contents: [{ role: 'user', parts: [{ text: userMessage }] }],
+            config: {
+              systemInstruction,
+              thinkingConfig: thinkingCfg,
+              tools,
+              toolConfig: {
+                functionCallingConfig: {
+                  mode: FunctionCallingConfigMode.ANY,
+                },
               },
             },
-          },
-        }),
-        new Promise<never>((_, reject) =>
-          setTimeout(() => reject(new Error('TIMEOUT_503')), 12000)
-        ),
-      ]);
+          }),
+          new Promise<never>((_, reject) =>
+            setTimeout(() => reject(new Error('TIMEOUT_503')), 9000)
+          ),
+        ]);
 
-      finalText = (turn2.text ?? '').trim();
-    }
+        const functionCalls = turn1.functionCalls;
+        let outText = (turn1.text ?? '').trim();
 
-    if (!finalText) {
-      return buildDeterministicCopilotFallback(state, userMessage, null);
-    }
+        if (functionCalls && functionCalls.length > 0) {
+          const previousContent = turn1.candidates?.[0]?.content;
+          const responseParts = functionCalls.map((fc) => {
+            const name = fc.name ?? 'analyzeDemandAndOverdue';
+            localCalled.push(name);
+            const result = executeCopilotTool(
+              name,
+              (fc.args as Record<string, unknown>) ?? {},
+              state
+            );
+            return {
+              functionResponse: {
+                id: fc.id,
+                name,
+                response: { result },
+              },
+            };
+          });
 
-    const econ = executeCopilotTool('evaluateEconomicEfficiency', {}, state);
-    const demand = executeCopilotTool('analyzeDemandAndOverdue', { includeScheduled: true }, state);
-    const riskAlerts: string[] = [];
-    if (Number(demand.overdueObligationsCount) > 0) {
-      riskAlerts.push(`${demand.overdueObligationsCount} ta muddati o‘tgan majburiyat ustuvor tartibda.`);
-    }
-    if (Number(demand.unresolvedUrgentQueueCount) > 0) {
-      riskAlerts.push(`Shoshilinch navbatda ${demand.unresolvedUrgentQueueCount} ta nuqta zaxira kutmoqda.`);
-    }
+          const contentsTurn2 = [
+            { role: 'user' as const, parts: [{ text: userMessage }] },
+            ...(previousContent ? [previousContent] : []),
+            { role: 'user' as const, parts: responseParts },
+          ];
 
-    return {
-      id: `cpl-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
-      role: 'assistant',
-      text: finalText,
-      createdAt: new Date().toISOString(),
-      provider: 'Gemini',
-      toolsCalled: Array.from(new Set(toolsCalled)),
-      economicSummary: `Teng qamrovda ${econ.tripsSaved} ta reys, ${econ.fuelSavedL} L dizel, ${Number(econ.operationalSavingsUzs).toLocaleString('uz-UZ')} so‘m va ${econ.co2AvoidedKg} kg CO2 tejalishi (PROGNOZ).`,
-      riskAlerts,
-      proposal: deriveCopilotProposal(userMessage, state),
-      geminiError: null,
-    };
-  } catch (err) {
-    return buildDeterministicCopilotFallback(state, userMessage, formatGeminiError(err));
-  }
+          const turn2 = await Promise.race([
+            ai.models.generateContent({
+              model: modelId,
+              contents: contentsTurn2,
+              config: {
+                systemInstruction,
+                thinkingConfig: thinkingCfg,
+                tools,
+                toolConfig: {
+                  functionCallingConfig: {
+                    mode: FunctionCallingConfigMode.NONE,
+                  },
+                },
+              },
+            }),
+            new Promise<never>((_, reject) =>
+              setTimeout(() => reject(new Error('TIMEOUT_503')), 9000)
+            ),
+          ]);
+
+          outText = (turn2.text ?? '').trim();
+        }
+
+        return { finalText: outText, called: localCalled };
+      });
+
+      if (!finalText) {
+        return buildDeterministicCopilotFallback(state, userMessage, null);
+      }
+
+      const econ = executeCopilotTool('evaluateEconomicEfficiency', {}, state);
+      const demand = executeCopilotTool('analyzeDemandAndOverdue', { includeScheduled: true }, state);
+      const riskAlerts: string[] = [];
+      if (Number(demand.overdueObligationsCount) > 0) {
+        riskAlerts.push(`${demand.overdueObligationsCount} ta muddati o‘tgan majburiyat ustuvor tartibda.`);
+      }
+      if (Number(demand.unresolvedUrgentQueueCount) > 0) {
+        riskAlerts.push(`Shoshilinch navbatda ${demand.unresolvedUrgentQueueCount} ta nuqta zaxira kutmoqda.`);
+      }
+
+      const msg: CopilotMessage = {
+        id: `cpl-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        role: 'assistant',
+        text: finalText,
+        createdAt: new Date().toISOString(),
+        provider: 'Gemini',
+        toolsCalled: Array.from(new Set(called)),
+        economicSummary: `Teng qamrovda ${econ.tripsSaved} ta reys, ${econ.fuelSavedL} L dizel, ${Number(econ.operationalSavingsUzs).toLocaleString('uz-UZ')} so‘m va ${econ.co2AvoidedKg} kg CO2 tejalishi (PROGNOZ).`,
+        riskAlerts,
+        proposal: deriveCopilotProposal(userMessage, state),
+        geminiError: null,
+      };
+      setCache(cacheKey, msg);
+      return msg;
+    } catch (err) {
+      const formatted = formatGeminiError(err);
+      recordGeminiFailure(err, formatted);
+      return buildDeterministicCopilotFallback(state, userMessage, formatted);
+    }
+  });
 }
 
 // ============================================================================

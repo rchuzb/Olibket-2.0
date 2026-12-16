@@ -150,16 +150,49 @@ export function SimulatorPage({ state }: SimulatorPageProps) {
         </button>
       </div>
 
-      {/* Equivalent Coverage Guarantee Banner */}
-      <div className="bg-[#ECFDF3] border border-[#BBF7D0] rounded-xl p-4 flex flex-wrap items-center justify-between gap-3">
+      {/* Equivalent Coverage & Consistent Daily Demand Snapshot Banner */}
+      <div className="bg-[#ECFDF3] border border-[#BBF7D0] rounded-xl p-4 space-y-3">
         <div className="flex items-start gap-2.5">
           <CheckCircle2 className="w-5 h-5 text-[#15803D] shrink-0 mt-0.5" aria-hidden="true" />
           <div className="text-xs text-[#14532D] space-y-0.5">
             <p className="font-semibold">
-              Teng xizmat qamrovi kafolati: har ikki ssenariy aynan {formatNumber(result.optimized.householdsServed)} ta xonadon va {result.optimized.businessStopsServed} ta biznes nuqtasiga ({formatKg(result.optimized.wasteCollectedKg)}) xizmat ko‘rsatadi.
+              Teng xizmat qamrovi va barqaror kunlik talab kesimi: har ikki ssenariy aynan {formatNumber(result.optimized.householdsServed)} ta xonadon va {result.optimized.businessStopsServed} ta biznes nuqtasiga ({formatKg(result.optimized.wasteCollectedKg)}) xizmat ko‘rsatadi.
             </p>
             <p className="text-[#166534]">
-              Soxta tejamkorlik yaratilmaydi — barcha raqamlar joriy bazadagi real talab va tanlangan texnika parametrlaridan deterministik hisoblanadi.
+              Marshrutlarni tasdiqlash kunlik umumiy talabni kamaytirmaydi — kutilayotgan, tasdiqlangan, ijrodagi va yakunlangan nuqtalar takrorlanishsiz yagona kesimda jamlanadi.
+            </p>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5 pt-2 border-t border-[#BBF7D0] text-xs">
+          <div className="bg-white/90 border border-[#BBF7D0] rounded-lg px-3 py-2">
+            <p className="text-[10px] text-[#526B5D]">Jami yagona nuqta</p>
+            <p className="font-mono font-bold text-sm text-[#0F1F17] tabular-nums">
+              {formatNumber(result.demandSnapshot.totalUniquePoints)} ta
+            </p>
+          </div>
+          <div className="bg-white/90 border border-[#BBF7D0] rounded-lg px-3 py-2">
+            <p className="text-[10px] text-[#526B5D]">Kutilmoqda</p>
+            <p className="font-mono font-bold text-sm text-amber-700 tabular-nums">
+              {formatNumber(result.demandSnapshot.pendingCount)} ta
+            </p>
+          </div>
+          <div className="bg-white/90 border border-[#BBF7D0] rounded-lg px-3 py-2">
+            <p className="text-[10px] text-[#526B5D]">Tasdiqlangan</p>
+            <p className="font-mono font-bold text-sm text-[#14532D] tabular-nums">
+              {formatNumber(result.demandSnapshot.approvedCount)} ta
+            </p>
+          </div>
+          <div className="bg-white/90 border border-[#BBF7D0] rounded-lg px-3 py-2">
+            <p className="text-[10px] text-[#526B5D]">Ijroda (Jarayonda)</p>
+            <p className="font-mono font-bold text-sm text-blue-700 tabular-nums">
+              {formatNumber(result.demandSnapshot.activeCount)} ta
+            </p>
+          </div>
+          <div className="bg-white/90 border border-[#BBF7D0] rounded-lg px-3 py-2">
+            <p className="text-[10px] text-[#526B5D]">Bugun yakunlangan</p>
+            <p className="font-mono font-bold text-sm text-emerald-700 tabular-nums">
+              {formatNumber(result.demandSnapshot.completedCount)} ta
             </p>
           </div>
         </div>
@@ -399,37 +432,37 @@ export function SimulatorPage({ state }: SimulatorPageProps) {
         </div>
       </div>
 
-      {/* Clear separation of DEMO, Forecast, and Actual Measured Data */}
+      {/* Clear separation of all 6 Data Provenance Categories */}
       <section className="bg-white border border-[#DCE7E0] rounded-xl p-5 space-y-3">
         <h2 className="font-display text-base font-bold text-[#0F1F17]">
-          Ma’lumot turlarini aniq ajratish (HAQIQIY / PROGNOZ / DEMO)
+          Ma’lumot aniqligi va manba toifalari (6 ta qat’iy maqom)
         </h2>
         <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs">
           <div className="p-4 rounded-lg bg-[#F7FAF8] border border-[#E7F0EA]">
-            <p className="font-semibold text-emerald-800">Haqiqiy o‘lchangan ma’lumotlar (HAQIQIY)</p>
+            <p className="font-semibold text-emerald-800">HAQIQIY / HAYDOVCHI KIRITGAN / TASDIQLANGAN</p>
             <p className="font-mono text-base font-bold text-[#0F1F17] tabular-nums mt-1">
-              {formatKg(result.dataProvenance.actualMeasuredWeightKg)} · {result.dataProvenance.actualMeasuredFuelL} L
+              {formatKg(result.dataProvenance.actualMeasuredWeightKg)} · {result.dataProvenance.actualMeasuredFuelL} L (TAXMINIY yoqilg‘i)
             </p>
             <p className="text-[#526B5D] mt-1">
-              Joriy sessiyada haydovchilar tomonidan tasdiqlangan haqiqiy yig‘im va reyslar.
+              Haydovchi kiritgan yig‘imlar aholi yoki mijoz tasdig‘igacha "HAYDOVCHI KIRITGAN", tasdiqdan keyin "TASDIQLANGAN" maqomida ajratiladi. Poligon tarozi chiptalari "HAQIQIY" hisoblanadi.
             </p>
           </div>
           <div className="p-4 rounded-lg bg-amber-50/70 border border-amber-200">
-            <p className="font-semibold text-amber-900">Simulyatsiya prognozi (PROGNOZ)</p>
+            <p className="font-semibold text-amber-900">TAXMINIY / PROGNOZ (Simulyatsiya)</p>
             <p className="font-mono text-base font-bold text-[#0F1F17] tabular-nums mt-1">
-              {formatKg(result.dataProvenance.forecastDemandKg)} · {result.deltas.fuelSavedL} L tejam
+              {formatKg(result.dataProvenance.forecastDemandKg)} · {result.deltas.fuelSavedL} L prognoz tejam
             </p>
             <p className="text-amber-900/80 mt-1">
-              Yuqoridagi interaktiv parametrlarga asoslangan modellashtirilgan taqqoslash.
+              Simulyatsiya qilingan yoqilg‘i, masofa va xarajat tejami hech qachon tasdiqlangan real amaliyot natijasi sifatida ko‘rsatilmaydi.
             </p>
           </div>
           <div className="p-4 rounded-lg bg-slate-50 border border-slate-200">
-            <p className="font-semibold text-slate-700">Tarixiy DEMO baza yozuvlari (DEMO)</p>
+            <p className="font-semibold text-slate-700">DEMO (Sintetik sinov ma’lumoti)</p>
             <p className="font-mono text-base font-bold text-[#0F1F17] tabular-nums mt-1">
               {formatKg(result.dataProvenance.demoBaselineWeightKg)} · {result.dataProvenance.demoBaselineFuelL} L
             </p>
             <p className="text-slate-600 mt-1">
-              Tizim sinovi uchun oldindan kiritilgan boshlang‘ich tarixiy reyslar.
+              Toshkent va Jizzax sinov hududlari uchun boshlang‘ich sintetik demo yozuvlar alohida saqlanadi.
             </p>
           </div>
         </div>

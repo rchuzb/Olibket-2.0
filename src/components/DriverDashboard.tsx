@@ -2,13 +2,17 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertOctagon,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   CloudOff,
   Download,
   Flag,
   MapPin,
+  Navigation,
   Play,
   QrCode,
   RefreshCw,
+  Search,
   Truck,
   Wifi,
   WifiOff,
@@ -68,6 +72,15 @@ export function DriverDashboard({ state, onSync, onError }: DriverDashboardProps
   // Household QR scan inline panel
   const [qrStopId, setQrStopId] = useState<string | null>(null);
   const [qrInputToken, setQrInputToken] = useState<string>('');
+
+  // Stop navigation, search, completion filter, pagination & duplicate-confirmation guard
+  const [stopSearchByRoute, setStopSearchByRoute] = useState<Record<string, string>>({});
+  const [stopFilterByRoute, setStopFilterByRoute] = useState<
+    Record<string, 'all' | 'remaining' | 'completed' | 'skipped' | 'overdue'>
+  >({});
+  const [stopPageByRoute, setStopPageByRoute] = useState<Record<string, number>>({});
+  const [showAllStopsByRoute, setShowAllStopsByRoute] = useState<Record<string, boolean>>({});
+  const [inFlightStopIds, setInFlightStopIds] = useState<Record<string, boolean>>({});
 
   const isEffectivelyOffline = !browserOnline || offlineWorkMode;
 
@@ -224,7 +237,7 @@ export function DriverDashboard({ state, onSync, onError }: DriverDashboardProps
     }
   };
 
-  // Stop actions with durable IndexedDB offline queue fallback
+  // Stop actions with duplicate-confirmation guard & durable IndexedDB offline queue fallback
   const handleStopCollect = async (
     routeId: string,
     routeCode: string,
@@ -232,29 +245,53 @@ export function DriverDashboard({ state, onSync, onError }: DriverDashboardProps
     stopLabel: string,
     actualKg: number
   ) => {
-    if (isEffectivelyOffline) {
-      const next = await enqueueOfflineAction({
-        idempotencyKey: createIdempotencyKey('collect', stopId),
-        action: 'collect',
-        routeId,
-        routeCode,
-        stopId,
-        stopLabel,
-        createdAt: new Date().toISOString(),
-        payload: { actualKg },
-      });
-      setOfflineQueue(next);
-      setLastSyncSummary(
-        `"${stopLabel}" (${actualKg} kg) qurilma IndexedDB oflayn navbatiga qo‘shildi (hali serverda saqlanmagan).`
-      );
+    if (inFlightStopIds[stopId]) {
+      return;
+    }
+    const alreadyQueued = offlineQueue.some(
+      (q) => q.routeId === routeId && q.stopId === stopId && (q.action === 'collect' || q.action === 'no-waste')
+    );
+    if (alreadyQueued) {
+      onError(`"${stopLabel}" uchun amal allaqachon oflayn navbatga qo‘shilgan (takroriy tasdiq bloklandi).`);
+      return;
+    }
+    if (!Number.isFinite(actualKg) || actualKg < 1 || actualKg > 5000) {
+      onError('Haqiqiy chiqindi vazni 1 kg dan 5 000 kg gacha bo‘lishi kerak.');
       return;
     }
 
-    await runAction(
-      `col-${stopId}`,
-      () => api.collectStop(routeId, stopId, actualKg),
-      `${stopLabel} — ${actualKg} kg chiqindi olindi.`
-    );
+    setInFlightStopIds((prev) => ({ ...prev, [stopId]: true }));
+    try {
+      if (isEffectivelyOffline) {
+        const next = await enqueueOfflineAction({
+          idempotencyKey: createIdempotencyKey('collect', stopId),
+          action: 'collect',
+          routeId,
+          routeCode,
+          stopId,
+          stopLabel,
+          createdAt: new Date().toISOString(),
+          payload: { actualKg },
+        });
+        setOfflineQueue(next);
+        setLastSyncSummary(
+          `"${stopLabel}" (${actualKg} kg) qurilma IndexedDB oflayn navbatiga qo‘shildi (hali serverda saqlanmagan).`
+        );
+        return;
+      }
+
+      await runAction(
+        `col-${stopId}`,
+        () => api.collectStop(routeId, stopId, actualKg),
+        `${stopLabel} — ${actualKg} kg chiqindi olindi (HAYDOVCHI KIRITGAN).`
+      );
+    } finally {
+      setInFlightStopIds((prev) => {
+        const copy = { ...prev };
+        delete copy[stopId];
+        return copy;
+      });
+    }
   };
 
   const handleStopNoWaste = async (
@@ -263,30 +300,49 @@ export function DriverDashboard({ state, onSync, onError }: DriverDashboardProps
     stopId: string,
     stopLabel: string
   ) => {
-    const reason = 'Darvoza oldida chiqindi chiqarilmagan';
-    if (isEffectivelyOffline) {
-      const next = await enqueueOfflineAction({
-        idempotencyKey: createIdempotencyKey('no-waste', stopId),
-        action: 'no-waste',
-        routeId,
-        routeCode,
-        stopId,
-        stopLabel,
-        createdAt: new Date().toISOString(),
-        payload: { reason },
-      });
-      setOfflineQueue(next);
-      setLastSyncSummary(
-        `"${stopLabel}" (chiqindi yo‘q) qurilma IndexedDB oflayn navbatiga qo‘shildi (hali serverda saqlanmagan).`
-      );
+    if (inFlightStopIds[stopId]) {
       return;
     }
-
-    await runAction(
-      `no-${stopId}`,
-      () => api.markNoWaste(routeId, stopId, reason),
-      `${stopLabel} bo‘yicha "Chiqindi yo‘q" qayd etildi (qonuniy muddat tiklanmadi).`
+    const alreadyQueued = offlineQueue.some(
+      (q) => q.routeId === routeId && q.stopId === stopId && (q.action === 'collect' || q.action === 'no-waste')
     );
+    if (alreadyQueued) {
+      onError(`"${stopLabel}" uchun amal allaqachon oflayn navbatda mavjud.`);
+      return;
+    }
+    const reason = 'Darvoza oldida chiqindi chiqarilmagan';
+    setInFlightStopIds((prev) => ({ ...prev, [stopId]: true }));
+    try {
+      if (isEffectivelyOffline) {
+        const next = await enqueueOfflineAction({
+          idempotencyKey: createIdempotencyKey('no-waste', stopId),
+          action: 'no-waste',
+          routeId,
+          routeCode,
+          stopId,
+          stopLabel,
+          createdAt: new Date().toISOString(),
+          payload: { reason },
+        });
+        setOfflineQueue(next);
+        setLastSyncSummary(
+          `"${stopLabel}" (chiqindi yo‘q) qurilma IndexedDB oflayn navbatiga qo‘shildi (hali serverda saqlanmagan).`
+        );
+        return;
+      }
+
+      await runAction(
+        `no-${stopId}`,
+        () => api.markNoWaste(routeId, stopId, reason),
+        `${stopLabel} bo‘yicha "Chiqindi yo‘q" qayd etildi (qonuniy muddat tiklanmadi).`
+      );
+    } finally {
+      setInFlightStopIds((prev) => {
+        const copy = { ...prev };
+        delete copy[stopId];
+        return copy;
+      });
+    }
   };
 
   const handleQrScanSubmit = async (
@@ -858,192 +914,521 @@ export function DriverDashboard({ state, onSync, onError }: DriverDashboardProps
                     </div>
                   )}
 
-                  {/* Stops List */}
-                  <div className="overflow-x-auto border border-[#E7F0EA] rounded-lg">
-                    <table className="w-full text-left text-xs">
-                      <thead className="bg-[#F7FAF8] text-[#526B5D] border-b border-[#E7F0EA]">
-                        <tr>
-                          <th className="py-2.5 px-3 font-medium">#</th>
-                          <th className="py-2.5 px-3 font-medium">Xonadon / Biznes</th>
-                          <th className="py-2.5 px-3 font-medium">Muddat</th>
-                          <th className="py-2.5 px-3 font-medium text-right">Taxminiy / Haqiqiy</th>
-                          <th className="py-2.5 px-3 font-medium">Holat</th>
-                          <th className="py-2.5 px-3 font-medium text-right">Haydovchi amali</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-[#E7F0EA]">
-                        {route.stops.slice(0, 25).map((stop, idx) => {
-                          const inputKg = actualWeights[stop.id] ?? stop.estimatedKg;
-                          const stopHousehold =
-                            stop.kind === 'xonadon'
-                              ? state.households.find((h) => h.id === stop.targetId)
-                              : undefined;
-                          const hasQueuedOffline = offlineQueue.some(
-                            (q) => q.stopId === stop.id && q.routeId === route.id
-                          );
+                  {/* Route Stop Metrics + Next-Stop Navigation + Search/Filter/Pagination */}
+                  {(() => {
+                    const nowMs = Date.now();
+                    const remainingStopsList = route.stops.filter((s) => s.status === 'Kutilmoqda');
+                    const skippedStopsCount = route.stops.filter(
+                      (s) => s.status === 'ChiqindiYoq' || s.status === 'Bajarilmadi'
+                    ).length;
+                    const overdueStopsCount = route.stops.filter(
+                      (s) => s.status === 'Kutilmoqda' && Date.parse(s.mandatoryDeadline) < nowMs
+                    ).length;
+                    const nextStop =
+                      remainingStopsList.find((s) => Date.parse(s.mandatoryDeadline) < nowMs) ??
+                      remainingStopsList[0] ??
+                      null;
 
-                          return (
-                            <tr key={stop.id} className="hover:bg-[#FAFCFB]">
-                              <td className="py-2.5 px-3 font-mono text-[#526B5D]">{idx + 1}</td>
-                              <td className="py-2.5 px-3">
-                                <div className="font-semibold text-[#0F1F17]">{stop.label}</div>
-                                <div className="text-[11px] text-[#526B5D]">
-                                  {stop.notes ??
-                                    (stop.kind === 'biznes' ? 'Biznes shartnoma' : 'Xonadon')}
-                                  {stop.qrScannedAt ? (
-                                    <span className="text-emerald-700 font-semibold">
-                                      {' '}
-                                      · QR tasdiqlangan ({formatDateTime(stop.qrScannedAt)})
-                                    </span>
-                                  ) : null}
-                                  {hasQueuedOffline ? (
-                                    <span className="text-amber-700 font-semibold">
-                                      {' '}
-                                      · Oflayn navbatda (sinxronlanmagan)
-                                    </span>
-                                  ) : null}
-                                </div>
-                                {qrStopId === stop.id && stopHousehold && (
-                                  <div className="mt-2 flex flex-wrap items-center gap-1.5 p-2 bg-[#F7FAF8] border border-[#C9DDD0] rounded-lg">
-                                    <input
-                                      type="text"
-                                      value={qrInputToken}
-                                      onChange={(e) => setQrInputToken(e.target.value)}
-                                      placeholder={stopHousehold.qrToken}
-                                      aria-label="Xonadon QR tokeni"
-                                      className="h-7 px-2 text-xs font-mono bg-white border border-[#C9DDD0] rounded w-44"
-                                    />
-                                    <button
-                                      type="button"
-                                      onClick={() =>
-                                        void handleQrScanSubmit(
-                                          route.id,
-                                          route.code,
-                                          stop.id,
-                                          stop.label
-                                        )
-                                      }
-                                      className="h-7 px-2.5 text-[11px] font-semibold text-white bg-[#15803D] rounded cursor-pointer"
-                                    >
-                                      Tasdiqlash
-                                    </button>
-                                    <button
-                                      type="button"
-                                      onClick={() => setQrInputToken(stopHousehold.qrToken)}
-                                      className="h-7 px-2 text-[11px] font-medium text-[#14532D] bg-[#ECFDF3] rounded cursor-pointer"
-                                    >
-                                      Namuna QR
-                                    </button>
-                                    <button
-                                      type="button"
-                                      onClick={() => setQrStopId(null)}
-                                      className="h-7 px-2 text-[11px] text-[#526B5D] cursor-pointer"
-                                    >
-                                      Yopish
-                                    </button>
-                                  </div>
+                    const searchText = (stopSearchByRoute[route.id] ?? '').trim().toLowerCase();
+                    const activeFilter = stopFilterByRoute[route.id] ?? 'all';
+                    const showAll = Boolean(showAllStopsByRoute[route.id]);
+                    const pageSize = 20;
+
+                    const indexedStops = route.stops.map((stop, origIdx) => ({ stop, origIdx }));
+                    const filteredStops = indexedStops.filter(({ stop }) => {
+                      if (activeFilter === 'remaining' && stop.status !== 'Kutilmoqda') return false;
+                      if (activeFilter === 'completed' && stop.status !== 'Olindi') return false;
+                      if (
+                        activeFilter === 'skipped' &&
+                        stop.status !== 'ChiqindiYoq' &&
+                        stop.status !== 'Bajarilmadi'
+                      ) {
+                        return false;
+                      }
+                      if (
+                        activeFilter === 'overdue' &&
+                        !(stop.status === 'Kutilmoqda' && Date.parse(stop.mandatoryDeadline) < nowMs)
+                      ) {
+                        return false;
+                      }
+                      if (searchText) {
+                        const hay = `${stop.label} ${stop.address} ${stop.streetName} ${stop.notes ?? ''}`.toLowerCase();
+                        return hay.includes(searchText);
+                      }
+                      return true;
+                    });
+
+                    const totalPages = Math.max(1, Math.ceil(filteredStops.length / pageSize));
+                    const currentPage = Math.min(stopPageByRoute[route.id] ?? 1, totalPages);
+                    const visibleStops = showAll
+                      ? filteredStops
+                      : filteredStops.slice((currentPage - 1) * pageSize, currentPage * pageSize);
+
+                    const nextStopKg = nextStop
+                      ? actualWeights[nextStop.id] ?? nextStop.estimatedKg
+                      : 0;
+                    const nextStopQueued = nextStop
+                      ? offlineQueue.some((q) => q.stopId === nextStop.id && q.routeId === route.id)
+                      : false;
+
+                    return (
+                      <div className="space-y-3">
+                        {/* Stop Status Counters */}
+                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
+                          <div className="p-2.5 bg-[#ECFDF3] border border-[#BBF7D0] rounded-lg">
+                            <span className="text-[#166534]">Bajarilgan (Olindi)</span>
+                            <p className="font-mono font-bold text-base text-[#14532D] tabular-nums">
+                              {collectedStops} ta
+                            </p>
+                          </div>
+                          <div className="p-2.5 bg-[#F7FAF8] border border-[#DCE7E0] rounded-lg">
+                            <span className="text-[#526B5D]">Qolgan nuqtalar</span>
+                            <p className="font-mono font-bold text-base text-[#0F1F17] tabular-nums">
+                              {remainingStopsList.length} ta
+                            </p>
+                          </div>
+                          <div className="p-2.5 bg-amber-50 border border-amber-200 rounded-lg">
+                            <span className="text-amber-800">O‘tkazilgan / Yo‘q</span>
+                            <p className="font-mono font-bold text-base text-amber-900 tabular-nums">
+                              {skippedStopsCount} ta
+                            </p>
+                          </div>
+                          <div className="p-2.5 bg-red-50 border border-red-200 rounded-lg">
+                            <span className="text-red-800">Muddati o‘tgan</span>
+                            <p className="font-mono font-bold text-base text-red-700 tabular-nums">
+                              {overdueStopsCount} ta
+                            </p>
+                          </div>
+                        </div>
+
+                        {/* Next-Stop Navigation Card */}
+                        {route.status === 'Jarayonda' && nextStop && (
+                          <div className="p-3.5 bg-[#ECFDF3] border border-[#86EFAC] rounded-lg flex flex-col md:flex-row md:items-center justify-between gap-3">
+                            <div className="space-y-0.5 text-xs">
+                              <div className="flex items-center gap-1.5 font-bold text-[#14532D]">
+                                <Navigation className="w-3.5 h-3.5" aria-hidden="true" />
+                                <span>Keyingi ustuvor nuqta: {nextStop.label}</span>
+                                {Date.parse(nextStop.mandatoryDeadline) < nowMs && (
+                                  <span className="text-red-700 font-semibold">· Muddati o‘tgan</span>
                                 )}
-                              </td>
-                              <td className="py-2.5 px-3 font-mono tabular-nums text-[#42584C] whitespace-nowrap">
-                                {formatDateTime(stop.mandatoryDeadline)}
-                              </td>
-                              <td className="py-2.5 px-3 text-right whitespace-nowrap">
-                                {stop.status === 'Kutilmoqda' && route.status === 'Jarayonda' ? (
-                                  <input
-                                    type="number"
-                                    aria-label={`${stop.label} haqiqiy vazn kg`}
-                                    min={1}
-                                    max={2000}
-                                    value={inputKg}
-                                    onChange={(e) =>
-                                      setActualWeights((prev) => ({
-                                        ...prev,
-                                        [stop.id]: Number(e.target.value),
-                                      }))
-                                    }
-                                    className="w-20 h-8 px-2 text-right font-mono tabular-nums border border-[#C9DDD0] rounded bg-white"
-                                  />
-                                ) : (
-                                  <span className="font-mono tabular-nums">
-                                    {formatKg(stop.actualKg ?? stop.estimatedKg)}
-                                  </span>
-                                )}
-                              </td>
-                              <td className="py-2.5 px-3 whitespace-nowrap">
-                                <span className={statusTone(stop.status)}>
-                                  {STOP_STATUS_LABELS[stop.status]}
-                                </span>
-                              </td>
-                              <td className="py-2.5 px-3 text-right whitespace-nowrap">
-                                {stop.status === 'Kutilmoqda' && route.status === 'Jarayonda' ? (
-                                  <div className="inline-flex items-center gap-1.5">
-                                    {stop.kind === 'xonadon' && !stop.qrScannedAt && (
-                                      <button
-                                        type="button"
-                                        onClick={() => {
-                                          setQrStopId(qrStopId === stop.id ? null : stop.id);
-                                          setQrInputToken('');
-                                        }}
-                                        className="inline-flex items-center gap-1 px-2 py-1.5 text-xs font-semibold text-[#14532D] bg-[#ECFDF3] hover:bg-[#DCFCE7] border border-[#BBF7D0] rounded-md cursor-pointer"
+                              </div>
+                              <p className="text-[#374B40] tabular-nums">
+                                {nextStop.address} · Taxminiy: {formatKg(nextStop.estimatedKg)} ·
+                                Muddat: {formatDateTime(nextStop.mandatoryDeadline)}
+                              </p>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-2 shrink-0">
+                              <input
+                                type="number"
+                                aria-label="Keyingi nuqta haqiqiy vazni"
+                                min={1}
+                                max={5000}
+                                value={nextStopKg}
+                                onChange={(e) =>
+                                  setActualWeights((prev) => ({
+                                    ...prev,
+                                    [nextStop.id]: Number(e.target.value),
+                                  }))
+                                }
+                                className="w-20 h-8 px-2 text-xs text-right font-mono tabular-nums bg-white border border-[#86EFAC] rounded-md"
+                              />
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void handleStopCollect(
+                                    route.id,
+                                    route.code,
+                                    nextStop.id,
+                                    nextStop.label,
+                                    nextStopKg
+                                  )
+                                }
+                                disabled={Boolean(inFlightStopIds[nextStop.id]) || nextStopQueued}
+                                className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-white bg-[#15803D] hover:bg-[#166534] rounded-md cursor-pointer disabled:opacity-50"
+                              >
+                                <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" />
+                                <span>{nextStopQueued ? 'Oflayn navbatda' : 'Olib ketildi'}</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void handleStopNoWaste(
+                                    route.id,
+                                    route.code,
+                                    nextStop.id,
+                                    nextStop.label
+                                  )
+                                }
+                                disabled={Boolean(inFlightStopIds[nextStop.id]) || nextStopQueued}
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-[#374B40] bg-white border border-[#C9DDD0] rounded-md cursor-pointer disabled:opacity-50"
+                              >
+                                <XCircle className="w-3.5 h-3.5" aria-hidden="true" />
+                                <span>Chiqindi yo‘q</span>
+                              </button>
+                            </div>
+                          </div>
+                        )}
+
+                        {/* Search + Filter Bar */}
+                        <div className="flex flex-col md:flex-row md:items-center justify-between gap-2.5">
+                          <div className="relative flex-1 max-w-sm">
+                            <Search
+                              className="w-3.5 h-3.5 text-[#526B5D] absolute left-3 top-1/2 -translate-y-1/2"
+                              aria-hidden="true"
+                            />
+                            <input
+                              type="text"
+                              value={stopSearchByRoute[route.id] ?? ''}
+                              onChange={(e) => {
+                                setStopSearchByRoute((prev) => ({
+                                  ...prev,
+                                  [route.id]: e.target.value,
+                                }));
+                                setStopPageByRoute((prev) => ({ ...prev, [route.id]: 1 }));
+                              }}
+                              placeholder="Xonadon, uy raqami yoki ko‘cha qidirish..."
+                              aria-label="Marshrut nuqtalarini qidirish"
+                              className="w-full h-9 pl-8 pr-3 text-xs bg-[#F7FAF8] border border-[#C9DDD0] rounded-lg focus:outline-none focus:border-[#15803D]"
+                            />
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                            {(
+                              [
+                                { id: 'all', label: `Barchasi (${route.stops.length})` },
+                                { id: 'remaining', label: `Qolgan (${remainingStopsList.length})` },
+                                { id: 'completed', label: `Bajarilgan (${collectedStops})` },
+                                { id: 'skipped', label: `O‘tkazilgan (${skippedStopsCount})` },
+                                { id: 'overdue', label: `Muddati o‘tgan (${overdueStopsCount})` },
+                              ] as const
+                            ).map((flt) => (
+                              <button
+                                key={flt.id}
+                                type="button"
+                                onClick={() => {
+                                  setStopFilterByRoute((prev) => ({ ...prev, [route.id]: flt.id }));
+                                  setStopPageByRoute((prev) => ({ ...prev, [route.id]: 1 }));
+                                }}
+                                className={`px-2.5 py-1.5 rounded-md font-medium cursor-pointer transition-colors ${
+                                  activeFilter === flt.id
+                                    ? 'bg-[#15803D] text-white'
+                                    : 'bg-[#F7FAF8] text-[#374B40] border border-[#DCE7E0] hover:bg-[#ECFDF3]'
+                                }`}
+                              >
+                                {flt.label}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+
+                        {/* Complete Accessible Stops Table (NO 25-stop truncation!) */}
+                        <div className="overflow-x-auto border border-[#E7F0EA] rounded-lg">
+                          <table className="w-full text-left text-xs">
+                            <thead className="bg-[#F7FAF8] text-[#526B5D] border-b border-[#E7F0EA]">
+                              <tr>
+                                <th className="py-2.5 px-3 font-medium">#</th>
+                                <th className="py-2.5 px-3 font-medium">Xonadon / Biznes</th>
+                                <th className="py-2.5 px-3 font-medium">Muddat</th>
+                                <th className="py-2.5 px-3 font-medium text-right">
+                                  Taxminiy / Haqiqiy
+                                </th>
+                                <th className="py-2.5 px-3 font-medium">Holat</th>
+                                <th className="py-2.5 px-3 font-medium text-right">
+                                  Haydovchi amali
+                                </th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-[#E7F0EA]">
+                              {visibleStops.length === 0 ? (
+                                <tr>
+                                  <td
+                                    colSpan={6}
+                                    className="py-6 px-3 text-center text-[#526B5D]"
+                                  >
+                                    Tanlangan filtr yoki qidiruv bo‘yicha nuqta topilmadi.
+                                  </td>
+                                </tr>
+                              ) : (
+                                visibleStops.map(({ stop, origIdx }) => {
+                                  const inputKg = actualWeights[stop.id] ?? stop.estimatedKg;
+                                  const stopHousehold =
+                                    stop.kind === 'xonadon'
+                                      ? state.households.find((h) => h.id === stop.targetId)
+                                      : undefined;
+                                  const hasQueuedOffline = offlineQueue.some(
+                                    (q) => q.stopId === stop.id && q.routeId === route.id
+                                  );
+                                  const isStopOverdue =
+                                    stop.status === 'Kutilmoqda' &&
+                                    Date.parse(stop.mandatoryDeadline) < nowMs;
+                                  const isBusyStop = Boolean(inFlightStopIds[stop.id]);
+
+                                  return (
+                                    <tr
+                                      key={stop.id}
+                                      className={`hover:bg-[#FAFCFB] ${
+                                        nextStop?.id === stop.id ? 'bg-[#F4FBF6]' : ''
+                                      }`}
+                                    >
+                                      <td className="py-2.5 px-3 font-mono text-[#526B5D]">
+                                        {origIdx + 1}
+                                      </td>
+                                      <td className="py-2.5 px-3">
+                                        <div className="font-semibold text-[#0F1F17]">
+                                          {stop.label}
+                                          {isStopOverdue && (
+                                            <span className="ml-1.5 text-[11px] font-semibold text-red-700">
+                                              (Muddati o‘tgan)
+                                            </span>
+                                          )}
+                                        </div>
+                                        <div className="text-[11px] text-[#526B5D]">
+                                          {stop.notes ??
+                                            (stop.kind === 'biznes'
+                                              ? 'Biznes shartnoma'
+                                              : 'Xonadon')}
+                                          {stop.qrScannedAt ? (
+                                            <span className="text-emerald-700 font-semibold">
+                                              {' '}
+                                              · QR tasdiqlangan ({formatDateTime(stop.qrScannedAt)})
+                                            </span>
+                                          ) : null}
+                                          {hasQueuedOffline ? (
+                                            <span className="text-amber-700 font-semibold">
+                                              {' '}
+                                              · Oflayn navbatda (sinxronlanmagan)
+                                            </span>
+                                          ) : null}
+                                        </div>
+                                        {qrStopId === stop.id && stopHousehold && (
+                                          <div className="mt-2 flex flex-wrap items-center gap-1.5 p-2 bg-[#F7FAF8] border border-[#C9DDD0] rounded-lg">
+                                            <input
+                                              type="text"
+                                              value={qrInputToken}
+                                              onChange={(e) => setQrInputToken(e.target.value)}
+                                              placeholder={stopHousehold.qrToken}
+                                              aria-label="Xonadon QR tokeni"
+                                              className="h-7 px-2 text-xs font-mono bg-white border border-[#C9DDD0] rounded w-44"
+                                            />
+                                            <button
+                                              type="button"
+                                              onClick={() =>
+                                                void handleQrScanSubmit(
+                                                  route.id,
+                                                  route.code,
+                                                  stop.id,
+                                                  stop.label
+                                                )
+                                              }
+                                              className="h-7 px-2.5 text-[11px] font-semibold text-white bg-[#15803D] rounded cursor-pointer"
+                                            >
+                                              Tasdiqlash
+                                            </button>
+                                            <button
+                                              type="button"
+                                              onClick={() => setQrInputToken(stopHousehold.qrToken)}
+                                              className="h-7 px-2 text-[11px] font-medium text-[#14532D] bg-[#ECFDF3] rounded cursor-pointer"
+                                            >
+                                              Namuna QR
+                                            </button>
+                                            <button
+                                              type="button"
+                                              onClick={() => setQrStopId(null)}
+                                              className="h-7 px-2 text-[11px] text-[#526B5D] cursor-pointer"
+                                            >
+                                              Yopish
+                                            </button>
+                                          </div>
+                                        )}
+                                      </td>
+                                      <td
+                                        className={`py-2.5 px-3 font-mono tabular-nums whitespace-nowrap ${
+                                          isStopOverdue
+                                            ? 'text-red-700 font-semibold'
+                                            : 'text-[#42584C]'
+                                        }`}
                                       >
-                                        <QrCode className="w-3.5 h-3.5" aria-hidden="true" />
-                                        <span>QR</span>
-                                      </button>
-                                    )}
+                                        {formatDateTime(stop.mandatoryDeadline)}
+                                      </td>
+                                      <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                                        {stop.status === 'Kutilmoqda' &&
+                                        route.status === 'Jarayonda' ? (
+                                          <input
+                                            type="number"
+                                            aria-label={`${stop.label} haqiqiy vazn kg`}
+                                            min={1}
+                                            max={5000}
+                                            value={inputKg}
+                                            onChange={(e) =>
+                                              setActualWeights((prev) => ({
+                                                ...prev,
+                                                [stop.id]: Number(e.target.value),
+                                              }))
+                                            }
+                                            className="w-20 h-8 px-2 text-right font-mono tabular-nums border border-[#C9DDD0] rounded bg-white"
+                                          />
+                                        ) : (
+                                          <span className="font-mono tabular-nums">
+                                            {formatKg(stop.actualKg ?? stop.estimatedKg)}
+                                          </span>
+                                        )}
+                                      </td>
+                                      <td className="py-2.5 px-3 whitespace-nowrap">
+                                        <span className={statusTone(stop.status)}>
+                                          {STOP_STATUS_LABELS[stop.status]}
+                                        </span>
+                                      </td>
+                                      <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                                        {stop.status === 'Kutilmoqda' &&
+                                        route.status === 'Jarayonda' ? (
+                                          <div className="inline-flex items-center gap-1.5">
+                                            {stop.kind === 'xonadon' && !stop.qrScannedAt && (
+                                              <button
+                                                type="button"
+                                                onClick={() => {
+                                                  setQrStopId(
+                                                    qrStopId === stop.id ? null : stop.id
+                                                  );
+                                                  setQrInputToken('');
+                                                }}
+                                                className="inline-flex items-center gap-1 px-2 py-1.5 text-xs font-semibold text-[#14532D] bg-[#ECFDF3] hover:bg-[#DCFCE7] border border-[#BBF7D0] rounded-md cursor-pointer"
+                                              >
+                                                <QrCode className="w-3.5 h-3.5" aria-hidden="true" />
+                                                <span>QR</span>
+                                              </button>
+                                            )}
+                                            <button
+                                              type="button"
+                                              onClick={() =>
+                                                void handleStopCollect(
+                                                  route.id,
+                                                  route.code,
+                                                  stop.id,
+                                                  stop.label,
+                                                  inputKg
+                                                )
+                                              }
+                                              disabled={isBusyStop || hasQueuedOffline}
+                                              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-white bg-[#15803D] hover:bg-[#166534] rounded-md cursor-pointer disabled:opacity-50"
+                                            >
+                                              <CheckCircle2
+                                                className="w-3.5 h-3.5"
+                                                aria-hidden="true"
+                                              />
+                                              <span>
+                                                {hasQueuedOffline
+                                                  ? 'Navbatda'
+                                                  : isBusyStop
+                                                    ? 'Saqlanmoqda...'
+                                                    : 'Chiqindi olindi'}
+                                              </span>
+                                            </button>
+                                            <button
+                                              type="button"
+                                              onClick={() =>
+                                                void handleStopNoWaste(
+                                                  route.id,
+                                                  route.code,
+                                                  stop.id,
+                                                  stop.label
+                                                )
+                                              }
+                                              disabled={isBusyStop || hasQueuedOffline}
+                                              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-[#374B40] bg-[#F7FAF8] hover:bg-[#EEF5F0] border border-[#DCE7E0] rounded-md cursor-pointer disabled:opacity-50"
+                                            >
+                                              <XCircle className="w-3.5 h-3.5" aria-hidden="true" />
+                                              <span>Chiqindi yo‘q</span>
+                                            </button>
+                                          </div>
+                                        ) : (
+                                          <span className="text-[11px] text-[#526B5D]">
+                                            {stop.completedAt
+                                              ? formatDateTime(stop.completedAt)
+                                              : 'Reys boshlanishini kuting'}
+                                          </span>
+                                        )}
+                                      </td>
+                                    </tr>
+                                  );
+                                })
+                              )}
+                            </tbody>
+                          </table>
+
+                          {/* Pagination & Show All Controls */}
+                          {filteredStops.length > pageSize && (
+                            <div className="px-3 py-2.5 bg-[#F7FAF8] border-t border-[#E7F0EA] flex flex-wrap items-center justify-between gap-2 text-xs text-[#42584C]">
+                              <span className="tabular-nums">
+                                Ko‘rsatilmoqda:{' '}
+                                <strong>
+                                  {showAll
+                                    ? `1–${filteredStops.length}`
+                                    : `${(currentPage - 1) * pageSize + 1}–${Math.min(
+                                        currentPage * pageSize,
+                                        filteredStops.length
+                                      )}`}
+                                </strong>{' '}
+                                / {filteredStops.length} ta nuqta (jami reysda {route.stops.length}{' '}
+                                ta)
+                              </span>
+
+                              <div className="flex items-center gap-1.5">
+                                {!showAll && (
+                                  <>
                                     <button
                                       type="button"
                                       onClick={() =>
-                                        void handleStopCollect(
-                                          route.id,
-                                          route.code,
-                                          stop.id,
-                                          stop.label,
-                                          inputKg
-                                        )
+                                        setStopPageByRoute((prev) => ({
+                                          ...prev,
+                                          [route.id]: Math.max(1, currentPage - 1),
+                                        }))
                                       }
-                                      disabled={busyAction === `col-${stop.id}`}
-                                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-white bg-[#15803D] hover:bg-[#166534] rounded-md cursor-pointer disabled:opacity-50"
+                                      disabled={currentPage <= 1}
+                                      className="inline-flex items-center gap-1 px-2.5 py-1 bg-white border border-[#C9DDD0] rounded-md font-medium cursor-pointer disabled:opacity-40"
                                     >
-                                      <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" />
-                                      <span>Chiqindi olindi</span>
+                                      <ChevronLeft className="w-3.5 h-3.5" aria-hidden="true" />
+                                      <span>Oldingi</span>
                                     </button>
+                                    <span className="font-mono px-1.5 tabular-nums">
+                                      {currentPage} / {totalPages}
+                                    </span>
                                     <button
                                       type="button"
                                       onClick={() =>
-                                        void handleStopNoWaste(
-                                          route.id,
-                                          route.code,
-                                          stop.id,
-                                          stop.label
-                                        )
+                                        setStopPageByRoute((prev) => ({
+                                          ...prev,
+                                          [route.id]: Math.min(totalPages, currentPage + 1),
+                                        }))
                                       }
-                                      disabled={busyAction === `no-${stop.id}`}
-                                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-[#374B40] bg-[#F7FAF8] hover:bg-[#EEF5F0] border border-[#DCE7E0] rounded-md cursor-pointer"
+                                      disabled={currentPage >= totalPages}
+                                      className="inline-flex items-center gap-1 px-2.5 py-1 bg-white border border-[#C9DDD0] rounded-md font-medium cursor-pointer disabled:opacity-40"
                                     >
-                                      <XCircle className="w-3.5 h-3.5" aria-hidden="true" />
-                                      <span>Chiqindi yo‘q</span>
+                                      <span>Keyingi</span>
+                                      <ChevronRight className="w-3.5 h-3.5" aria-hidden="true" />
                                     </button>
-                                  </div>
-                                ) : (
-                                  <span className="text-[11px] text-[#526B5D]">
-                                    {stop.completedAt
-                                      ? formatDateTime(stop.completedAt)
-                                      : 'Reys boshlanishini kuting'}
-                                  </span>
+                                  </>
                                 )}
-                              </td>
-                            </tr>
-                          );
-                        })}
-                      </tbody>
-                    </table>
-                    {route.stops.length > 25 && (
-                      <p className="p-2.5 text-xs text-[#526B5D] bg-[#F7FAF8] border-t border-[#E7F0EA]">
-                        Dastlabki 25 ta ustuvor nuqta ko‘rsatilmoqda (reysda jami{' '}
-                        {route.stops.length} ta nuqta mavjud).
-                      </p>
-                    )}
-                  </div>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setShowAllStopsByRoute((prev) => ({
+                                      ...prev,
+                                      [route.id]: !showAll,
+                                    }))
+                                  }
+                                  className="px-2.5 py-1 font-semibold text-[#14532D] bg-[#ECFDF3] border border-[#BBF7D0] rounded-md cursor-pointer"
+                                >
+                                  {showAll
+                                    ? 'Sahifalashga qaytish'
+                                    : `Barchasini ko‘rsatish (${filteredStops.length})`}
+                                </button>
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })()}
                 </article>
               );
             })}

@@ -17,6 +17,8 @@ import type {
   AppState,
   AppViewId,
   CopilotProposalAction,
+  DisputeStatus,
+  GeminiAiStatus,
   RoutePlan,
   Vehicle,
   VehicleStatus,
@@ -24,7 +26,9 @@ import type {
 import { buildPendingObligations, recommendAlternativeVehicles } from '../shared/planner';
 import { api, type StateEnvelope } from '../lib/api';
 import {
+  DISPUTE_STATUS_LABELS,
   DRIVER_AVAIL_LABELS,
+  GEMINI_MODE_LABELS,
   ROUTE_STATUS_LABELS,
   SPECIAL_STATUS_LABELS,
   VEHICLE_STATUS_LABELS,
@@ -36,6 +40,7 @@ import {
 
 interface DispatcherDashboardProps {
   state: AppState;
+  aiStatus?: GeminiAiStatus;
   onSync: (env: StateEnvelope, message?: string) => void;
   onError: (msg: string) => void;
   onOpenView?: (view: AppViewId) => void;
@@ -50,11 +55,14 @@ const COPILOT_QUICK_PROMPTS = [
 
 export function DispatcherDashboard({
   state,
+  aiStatus,
   onSync,
   onError,
   onOpenView,
 }: DispatcherDashboardProps) {
-  const [activeTab, setActiveTab] = useState<'planner' | 'copilot' | 'fleet' | 'special'>('planner');
+  const [activeTab, setActiveTab] = useState<'planner' | 'copilot' | 'fleet' | 'special' | 'disputes'>('planner');
+  const [disputeNotes, setDisputeNotes] = useState<Record<string, string>>({});
+  const [updatingAi, setUpdatingAi] = useState(false);
   const [includeScheduled, setIncludeScheduled] = useState(true);
   const [preferredVehicleId, setPreferredVehicleId] = useState<string>(
     state.vehicles.find((v) => v.type === 'Maishiy' && v.status === 'Faol')?.id ?? ''
@@ -377,6 +385,59 @@ export function DispatcherDashboard({
     }
   };
 
+  const handleUpdateAiModel = async (activeModel: string) => {
+    setUpdatingAi(true);
+    try {
+      const env = await api.updateAiConfig({ activeModel });
+      onSync(env, `AI modeli ${activeModel} ga o‘tkazildi.`);
+    } catch (err) {
+      onError(err instanceof Error ? err.message : 'AI modelini o‘zgartirishda xatolik');
+    } finally {
+      setUpdatingAi(false);
+    }
+  };
+
+  const handleToggleAiCache = async (cacheEnabled: boolean) => {
+    setUpdatingAi(true);
+    try {
+      const env = await api.updateAiConfig({ cacheEnabled });
+      onSync(env, `AI keshlash ${cacheEnabled ? 'yoqildi' : 'o‘chirildi'}.`);
+    } catch (err) {
+      onError(err instanceof Error ? err.message : 'AI sozlamasini yangilashda xatolik');
+    } finally {
+      setUpdatingAi(false);
+    }
+  };
+
+  const handleUpdateDispute = async (
+    disputeId: string,
+    status: DisputeStatus,
+    assignCorrectiveService = false
+  ) => {
+    setBusyId(disputeId);
+    try {
+      const env = await api.updateDispute(disputeId, {
+        status,
+        dispatcherNote: disputeNotes[disputeId] || undefined,
+        assignCorrectiveService,
+      });
+      onSync(
+        env,
+        assignCorrectiveService
+          ? 'Qayta xizmat navbatga qo‘shildi va aholi ogohlantirildi.'
+          : 'E’tiroz holati yangilandi.'
+      );
+    } catch (err) {
+      onError(err instanceof Error ? err.message : 'E’tirozni yangilashda xatolik');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const openDisputesCount = (state.disputes ?? []).filter(
+    (d) => d.status === 'Ochiq' || d.status === 'DalilSoraldi'
+  ).length;
+
   return (
     <div className="space-y-6">
       {/* Header + Primary AQLLI REJALASHTIRISH Action */}
@@ -426,8 +487,67 @@ export function DispatcherDashboard({
         </div>
       </div>
 
+      {/* Gemini AI Availability, Operating Mode & Model Selector Bar */}
+      {aiStatus && (
+        <section className="bg-white border border-[#DCE7E0] rounded-xl p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3 text-xs">
+          <div className="space-y-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="font-bold text-[#0F1F17]">AI ish rejimi:</span>
+              <span
+                className={`px-2 py-0.5 rounded-md font-semibold ${
+                  aiStatus.mode === 'GEMINI_FAOL'
+                    ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+                    : aiStatus.mode === 'KVOTA_CHEKLANGAN'
+                      ? 'bg-amber-50 text-amber-800 border border-amber-200'
+                      : 'bg-slate-100 text-slate-700 border border-slate-200'
+                }`}
+              >
+                {GEMINI_MODE_LABELS[aiStatus.mode]}
+              </span>
+              <span className="text-[#526B5D] font-mono tabular-nums">
+                Gemini: {aiStatus.geminiSuccessCount} · Kesh: {aiStatus.cacheHits} · Zaxira: {aiStatus.fallbackCount} · 429: {aiStatus.rateLimit429Count}
+              </span>
+            </div>
+            <p className="text-[11px] text-[#526B5D]">
+              Deterministik hisob-kitoblar hech qachon Gemini javobi sifatida ko‘rsatilmaydi. Barcha qarorlar dispetcher tasdig‘ini talab qiladi.
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <label htmlFor="gemini-model-select" className="text-[#42584C] font-medium">
+              Model:
+            </label>
+            <select
+              id="gemini-model-select"
+              disabled={updatingAi}
+              value={aiStatus.activeModel}
+              onChange={(e) => void handleUpdateAiModel(e.target.value)}
+              className="h-8 px-2.5 text-xs bg-white border border-[#C9DDD0] rounded-lg"
+            >
+              {aiStatus.supportedModels.map((m) => (
+                <option key={m.id} value={m.id}>
+                  {m.labelUz}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              disabled={updatingAi}
+              onClick={() => void handleToggleAiCache(!aiStatus.cacheEnabled)}
+              className={`h-8 px-2.5 text-xs font-semibold rounded-lg border cursor-pointer ${
+                aiStatus.cacheEnabled
+                  ? 'bg-[#ECFDF3] text-[#14532D] border-[#BBF7D0]'
+                  : 'bg-white text-[#526B5D] border-[#DCE7E0]'
+              }`}
+            >
+              Kesh: {aiStatus.cacheEnabled ? 'Yoqilgan' : 'O‘chirilgan'}
+            </button>
+          </div>
+        </section>
+      )}
+
       {/* Tabs */}
-      <div className="flex flex-wrap items-center gap-1 p-1 bg-[#EEF5F0] rounded-lg border border-[#DCE7E0] w-fit">
+      <div className="flex flex-wrap items-center gap-1 p-1 bg-[#EEF5F0] rounded-lg border border-[#DCE7E0] w-fit max-w-full">
         <button
           type="button"
           onClick={() => setActiveTab('planner')}
@@ -473,7 +593,110 @@ export function DispatcherDashboard({
         >
           Maxsus buyurtmalar ({state.specialOrders.length})
         </button>
+        <button
+          type="button"
+          onClick={() => setActiveTab('disputes')}
+          className={`px-4 py-2 text-xs font-semibold rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+            activeTab === 'disputes'
+              ? 'bg-white text-[#14532D] shadow-xs'
+              : 'text-[#42584C] hover:text-[#0F1F17]'
+          }`}
+        >
+          E’tirozlar / Nizolar ({openDisputesCount} ochiq)
+        </button>
       </div>
+
+      {activeTab === 'disputes' && (
+        <section className="bg-white border border-[#DCE7E0] rounded-xl p-6 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="font-display text-lg font-bold text-[#0F1F17]">
+                Aholi xizmat e’tirozlari (nizolar) boshqaruvi
+              </h2>
+              <p className="text-xs text-[#42584C]">
+                Aholi haydovchi tasdig‘iga e’tiroz bildirganda, dispetcher dalil so‘rashi yoki ustuvor qayta xizmat tayinlashi mumkin.
+              </p>
+            </div>
+            <span className="text-xs font-mono text-[#526B5D]">
+              Jami: {(state.disputes ?? []).length} ta
+            </span>
+          </div>
+
+          {(state.disputes ?? []).length === 0 ? (
+            <p className="text-sm text-[#526B5D] py-8 text-center border border-dashed border-[#DCE7E0] rounded-lg">
+              Hozircha aholi tomonidan ochilgan xizmat e’tirozlari yo‘q.
+            </p>
+          ) : (
+            <div className="divide-y divide-[#E7F0EA]">
+              {(state.disputes ?? []).map((dsp) => {
+                const hh = state.households.find((h) => h.id === dsp.householdId);
+                return (
+                  <div key={dsp.id} className="py-4 space-y-3 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <span className="font-semibold text-sm text-[#0F1F17]">
+                          {hh?.ownerName ?? dsp.householdId} ({hh?.code ?? '—'})
+                        </span>{' '}
+                        <span className={statusTone(dsp.status)}>
+                          · {DISPUTE_STATUS_LABELS[dsp.status]}
+                        </span>
+                      </div>
+                      <span className="font-mono text-[#526B5D]">
+                        {formatDateTime(dsp.createdAt)}
+                      </span>
+                    </div>
+                    <p className="text-[#374B40] bg-[#F7FAF8] border border-[#E7F0EA] rounded-lg p-3">
+                      <strong>Aholi sababi:</strong> {dsp.reason}
+                    </p>
+                    {dsp.dispatcherResolutionNote && (
+                      <p className="text-[#14532D]">
+                        <strong>Dispetcher izohi:</strong> {dsp.dispatcherResolutionNote}
+                      </p>
+                    )}
+                    {dsp.status !== 'HalQilindi' && (
+                      <div className="flex flex-col sm:flex-row gap-2 items-stretch sm:items-center">
+                        <input
+                          type="text"
+                          placeholder="Dispetcher qarori yoki izohi..."
+                          value={disputeNotes[dsp.id] ?? ''}
+                          onChange={(e) =>
+                            setDisputeNotes((prev) => ({ ...prev, [dsp.id]: e.target.value }))
+                          }
+                          className="flex-1 h-9 px-3 border border-[#C9DDD0] rounded-lg"
+                        />
+                        <button
+                          type="button"
+                          disabled={busyId === dsp.id}
+                          onClick={() => void handleUpdateDispute(dsp.id, 'DalilSoraldi')}
+                          className="px-3 h-9 text-xs font-semibold text-amber-800 bg-amber-50 hover:bg-amber-100 border border-amber-200 rounded-lg cursor-pointer whitespace-nowrap"
+                        >
+                          Dalil so‘rash
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busyId === dsp.id}
+                          onClick={() => void handleUpdateDispute(dsp.id, 'TuzatuvchiReys', true)}
+                          className="px-3 h-9 text-xs font-semibold text-white bg-[#15803D] hover:bg-[#166534] rounded-lg cursor-pointer whitespace-nowrap"
+                        >
+                          Qayta xizmat tayinlash
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busyId === dsp.id}
+                          onClick={() => void handleUpdateDispute(dsp.id, 'HalQilindi')}
+                          className="px-3 h-9 text-xs font-semibold text-[#14532D] bg-[#ECFDF3] border border-[#BBF7D0] rounded-lg cursor-pointer whitespace-nowrap"
+                        >
+                          Hal qilindi
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      )}
 
       {activeTab === 'planner' && (
         <div className="space-y-6">

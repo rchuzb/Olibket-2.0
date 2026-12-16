@@ -29,6 +29,7 @@ import { api, type StateEnvelope } from '../lib/api';
 import {
   COMPLAINT_STATUS_LABELS,
   DATA_SOURCE_LABELS,
+  DISPUTE_STATUS_LABELS,
   REQUEST_STATUS_LABELS,
   SPECIAL_STATUS_LABELS,
   WASTE_IMAGE_CATEGORY_LABELS,
@@ -107,6 +108,17 @@ export function HouseholdDashboard({ state, onSync, onError }: HouseholdDashboar
   const recognitionRef = useRef<{ stop: () => void } | null>(null);
 
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [disputeTargetReqId, setDisputeTargetReqId] = useState<string | null>(null);
+  const [disputeReason, setDisputeReason] = useState('');
+
+  // Keep selectedStreetId in sync when switching territory (e.g., Toshkent <-> Jizzax)
+  useEffect(() => {
+    if (!state.streets.some((s) => s.id === selectedStreetId) && state.streets[0]) {
+      setSelectedStreetId(state.streets[0].id);
+      const firstHh = state.households.find((h) => h.streetId === state.streets[0].id);
+      if (firstHh) setSelectedHouseholdId(firstHh.id);
+    }
+  }, [state.streets, state.households, selectedStreetId]);
 
   const streetHouseholds = useMemo(
     () => state.households.filter((h) => h.streetId === selectedStreetId),
@@ -197,6 +209,33 @@ export function HouseholdDashboard({ state, onSync, onError }: HouseholdDashboar
     () => state.complaints.filter((c) => c.householdId === household?.id),
     [state.complaints, household?.id]
   );
+
+  const myDisputes = useMemo(
+    () => (state.disputes ?? []).filter((d) => d.householdId === household?.id),
+    [state.disputes, household?.id]
+  );
+
+  const handleOpenDispute = async (reqId: string) => {
+    if (!household || disputeReason.trim().length < 5) {
+      onError('E’tiroz sababini kamida 5 ta belgi bilan kiriting.');
+      return;
+    }
+    setBusyId(reqId);
+    try {
+      const env = await api.createDispute({
+        householdId: household.id,
+        requestId: reqId,
+        reason: disputeReason.trim(),
+      });
+      setDisputeTargetReqId(null);
+      setDisputeReason('');
+      onSync(env, 'Xizmat e’tirozingiz (nizo) dispetcherga yuborildi.');
+    } catch (err) {
+      onError(err instanceof Error ? err.message : 'E’tiroz yuborishda xatolik');
+    } finally {
+      setBusyId(null);
+    }
+  };
 
   const handleStreetChange = (streetId: string) => {
     setSelectedStreetId(streetId);
@@ -804,57 +843,139 @@ export function HouseholdDashboard({ state, onSync, onError }: HouseholdDashboar
                 </p>
               ) : (
                 <div className="divide-y divide-[#E7F0EA]">
-                  {myRequests.map((req) => (
-                    <div
-                      key={req.id}
-                      className="py-4 first:pt-0 last:pb-0 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
-                    >
-                      <div className="space-y-1">
-                        <div className="flex flex-wrap items-center gap-2 text-sm">
-                          <span className="font-semibold text-[#0F1F17] tabular-nums">
-                            {formatKg(req.actualCollectedKg ?? req.estimatedKg)}
-                          </span>
-                          <span className="text-[#9AB0A3]" aria-hidden="true">
-                            ·
-                          </span>
-                          <span className={statusTone(req.status)}>
-                            {REQUEST_STATUS_LABELS[req.status]}
-                          </span>
-                          <span className="text-[#9AB0A3]" aria-hidden="true">
-                            ·
-                          </span>
-                          <span className="text-xs text-[#526B5D]">
-                            {DATA_SOURCE_LABELS[req.source]}
-                          </span>
-                        </div>
-                        <p className="text-xs text-[#42584C]">
-                          {req.quantityLabel} {req.notes ? `— ${req.notes}` : ''}
-                        </p>
-                        <p className="text-xs text-[#526B5D] font-mono tabular-nums">
-                          Majburiy muddat: {formatDateTime(req.mandatoryDeadline)}
-                          {req.actualCollectedKg
-                            ? ` · Haqiqiy o‘lchov: ${formatKg(req.actualCollectedKg)}`
-                            : ''}
-                        </p>
-                      </div>
+                  {myRequests.map((req) => {
+                    const assignedRoute = req.assignedRouteId
+                      ? state.routes.find((r) => r.id === req.assignedRouteId)
+                      : undefined;
+                    const stageIndex =
+                      req.status === 'Tasdiqlangan'
+                        ? 6
+                        : req.status === 'YigibOlingan'
+                          ? 4
+                          : assignedRoute?.status === 'Jarayonda'
+                            ? 3
+                            : req.status === 'Rejalashtirilgan'
+                              ? 2
+                              : 1;
+                    const lifecycleSteps = [
+                      'So‘rov',
+                      'AI tahlil',
+                      'Tasdiq',
+                      'Haydovchi',
+                      'Yig‘im',
+                      'Aholi tasdig‘i',
+                      'Hisobot',
+                    ];
+                    const linkedDispute = myDisputes.find((d) => d.requestId === req.id);
 
-                      {req.status === 'YigibOlingan' && (
-                        <button
-                          type="button"
-                          onClick={() => void handleConfirmCollection(req.id)}
-                          disabled={busyId === req.id}
-                          className="px-4 py-2 text-xs font-semibold text-white bg-[#15803D] hover:bg-[#166534] rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
-                        >
-                          {busyId === req.id ? 'Tasdiqlanmoqda...' : 'Olib ketilganini tasdiqlash'}
-                        </button>
-                      )}
-                      {req.status === 'Tasdiqlangan' && (
-                        <span className="text-xs font-semibold text-emerald-700 whitespace-nowrap">
-                          Tasdiqlangan · {formatDateTime(req.confirmedByResidentAt)}
-                        </span>
-                      )}
-                    </div>
-                  ))}
+                    return (
+                      <div key={req.id} className="py-4 first:pt-0 last:pb-0 space-y-3">
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                          <div className="space-y-1">
+                            <div className="flex flex-wrap items-center gap-2 text-sm">
+                              <span className="font-semibold text-[#0F1F17] tabular-nums">
+                                {formatKg(req.actualCollectedKg ?? req.estimatedKg)}
+                              </span>
+                              <span className="text-[#9AB0A3]" aria-hidden="true">·</span>
+                              <span className={statusTone(req.status)}>
+                                {REQUEST_STATUS_LABELS[req.status]}
+                              </span>
+                              <span className="text-[#9AB0A3]" aria-hidden="true">·</span>
+                              <span className="text-xs text-[#526B5D]">
+                                {DATA_SOURCE_LABELS[req.measurementSource ?? req.source]}
+                              </span>
+                            </div>
+                            <p className="text-xs text-[#42584C]">
+                              {req.quantityLabel} {req.notes ? `— ${req.notes}` : ''}
+                            </p>
+                            <p className="text-xs text-[#526B5D] font-mono tabular-nums">
+                              Majburiy muddat: {formatDateTime(req.mandatoryDeadline)}
+                              {req.actualCollectedKg
+                                ? ` · Kiritilgan vazn: ${formatKg(req.actualCollectedKg)}`
+                                : ''}
+                            </p>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-2 shrink-0">
+                            {req.status === 'YigibOlingan' && (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => void handleConfirmCollection(req.id)}
+                                  disabled={busyId === req.id}
+                                  className="px-3.5 py-2 text-xs font-semibold text-white bg-[#15803D] hover:bg-[#166534] rounded-lg transition-colors whitespace-nowrap cursor-pointer disabled:opacity-50"
+                                >
+                                  {busyId === req.id ? 'Tasdiqlanmoqda...' : 'Olib ketilganini tasdiqlash'}
+                                </button>
+                                {!linkedDispute && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setDisputeTargetReqId((prev) => (prev === req.id ? null : req.id))
+                                    }
+                                    className="px-3 py-2 text-xs font-semibold text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 rounded-lg whitespace-nowrap cursor-pointer"
+                                  >
+                                    E’tiroz bildirish
+                                  </button>
+                                )}
+                              </>
+                            )}
+                            {req.status === 'Tasdiqlangan' && (
+                              <span className="text-xs font-semibold text-emerald-700 whitespace-nowrap">
+                                Tasdiqlangan · {formatDateTime(req.confirmedByResidentAt)}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+
+                        {/* 7-step service lifecycle bar */}
+                        <div className="flex flex-wrap items-center gap-1 text-[10px]">
+                          {lifecycleSteps.map((stepName, idx) => (
+                            <span
+                              key={stepName}
+                              className={`px-2 py-0.5 rounded border ${
+                                idx <= stageIndex
+                                  ? 'bg-[#ECFDF3] text-[#14532D] border-[#BBF7D0] font-semibold'
+                                  : 'bg-[#F7FAF8] text-[#7A9184] border-[#E7F0EA]'
+                              }`}
+                            >
+                              {idx + 1}. {stepName}
+                            </span>
+                          ))}
+                        </div>
+
+                        {linkedDispute && (
+                          <div className="p-2.5 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-950">
+                            <strong>E’tiroz ({DISPUTE_STATUS_LABELS[linkedDispute.status]}):</strong>{' '}
+                            {linkedDispute.reason}
+                            {linkedDispute.dispatcherResolutionNote
+                              ? ` — Dispetcher: ${linkedDispute.dispatcherResolutionNote}`
+                              : ''}
+                          </div>
+                        )}
+
+                        {disputeTargetReqId === req.id && (
+                          <div className="p-3 rounded-lg bg-red-50/70 border border-red-200 flex flex-col sm:flex-row gap-2">
+                            <input
+                              type="text"
+                              placeholder="Nima sababdan haydovchi tasdig‘iga qo‘shilmaysiz? (masalan, chiqindi olib ketilmagan)"
+                              value={disputeReason}
+                              onChange={(e) => setDisputeReason(e.target.value)}
+                              className="flex-1 h-9 px-3 text-xs bg-white border border-red-200 rounded-lg"
+                            />
+                            <button
+                              type="button"
+                              disabled={busyId === req.id}
+                              onClick={() => void handleOpenDispute(req.id)}
+                              className="px-3.5 h-9 text-xs font-semibold text-white bg-red-700 hover:bg-red-800 rounded-lg cursor-pointer whitespace-nowrap"
+                            >
+                              E’tirozni yuborish
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
                 </div>
               )}
             </section>

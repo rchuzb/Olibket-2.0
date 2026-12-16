@@ -227,6 +227,40 @@ export function BusinessDashboard({ state, onSync, onError }: BusinessDashboardP
         </div>
       </div>
 
+      {/* Separate workflows for Individual Households vs YATT vs MChJ */}
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+        <div className="p-3.5 rounded-xl bg-white border border-[#DCE7E0]">
+          <p className="font-bold text-[#14532D]">1. Aholi (Jismoniy shaxslar)</p>
+          <p className="text-[#42584C] mt-1">
+            Alohida "Aholi" kabinetida xizmat ko‘rsatiladi: ilova 0 so‘m, VMQ 95/648 bo‘yicha 3–7 kunlik majburiy davriylik va aholi tasdig‘i.
+          </p>
+        </div>
+        <div
+          className={`p-3.5 rounded-xl border ${
+            selectedBiz?.legalType === 'YATT'
+              ? 'bg-[#ECFDF3] border-[#15803D]'
+              : 'bg-white border-[#DCE7E0]'
+          }`}
+        >
+          <p className="font-bold text-[#0F1F17]">2. YATT (Yakka tartibdagi tadbirkor)</p>
+          <p className="text-[#42584C] mt-1">
+            Soddalashtirilgan STIR ro‘yxati, kichik savdo/xizmat nuqtalari tarifi (`BZ-YATT`), haftasiga 2–3 marta yoki har kuni yig‘im.
+          </p>
+        </div>
+        <div
+          className={`p-3.5 rounded-xl border ${
+            selectedBiz?.legalType === 'MChJ'
+              ? 'bg-[#ECFDF3] border-[#15803D]'
+              : 'bg-white border-[#DCE7E0]'
+          }`}
+        >
+          <p className="font-bold text-[#0F1F17]">3. MChJ (Yuridik shaxs)</p>
+          <p className="text-[#42584C] mt-1">
+            Korporativ shartnoma (`BZ-MCHJ`), katta kunlik yuklama, maxsus texnika (C/CE toifali haydovchi) va shaffof dalolatnoma oqimi.
+          </p>
+        </div>
+      </div>
+
       {/* Tabs */}
       <div className="flex flex-wrap items-center gap-1 p-1 bg-[#EEF5F0] rounded-lg border border-[#DCE7E0] w-fit max-w-full">
         <button

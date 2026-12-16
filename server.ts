@@ -12,8 +12,10 @@ import {
 import {
   analyzeDispatchPlanWithGemini,
   classifyWasteImageWithGemini,
+  getGeminiOperationalStatus,
   parseUzbekVoiceRequestWithGemini,
   runVirtualDispatcherCopilot,
+  updateGeminiConfig,
 } from './server/gemini.ts';
 import {
   getTelegramIntegrationStatus,
@@ -29,18 +31,26 @@ import {
 } from './src/shared/planner.ts';
 import { computeAnalytics } from './src/shared/analytics.ts';
 import { computeRegionalOverview } from './src/shared/regional.ts';
-import { computeNextDeadlineAfterActualCollection } from './src/shared/compliance.ts';
+import {
+  computeNextDeadlineAfterActualCollection,
+  regenerateRecurringObligations,
+} from './src/shared/compliance.ts';
 import { generateHouseholdQrToken, haversineMeters } from './src/shared/enterprise.ts';
 import type {
   AppState,
+  AuditLogEntry,
   BusinessLegalType,
   ContractFrequency,
   ContractStatus,
+  DisputeStatus,
   EnterpriseStaffRole,
   MaintenanceRecordType,
+  RoleId,
   RoutePlan,
+  ServiceDispute,
   ServicePointCategory,
   SpecialWasteType,
+  TerritoryId,
   VehicleStatus,
 } from './src/shared/types.ts';
 
@@ -87,7 +97,25 @@ function buildPayload(state: AppState) {
     state,
     analytics: computeAnalytics(state),
     pendingObligationsCount: buildPendingObligations(state).length,
+    aiStatus: getGeminiOperationalStatus(),
   };
+}
+
+function appendAuditLog(
+  state: AppState,
+  entry: Omit<AuditLogEntry, 'id' | 'timestamp'>
+) {
+  if (!Array.isArray(state.auditLogs)) {
+    state.auditLogs = [];
+  }
+  state.auditLogs.unshift({
+    id: `aud-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    timestamp: new Date().toISOString(),
+    ...entry,
+  });
+  if (state.auditLogs.length > 250) {
+    state.auditLogs = state.auditLogs.slice(0, 250);
+  }
 }
 
 function pushNotification(
@@ -100,8 +128,8 @@ function pushNotification(
     read: false,
     ...notif,
   });
-  if (state.notifications.length > 60) {
-    state.notifications = state.notifications.slice(0, 60);
+  if (state.notifications.length > 400) {
+    state.notifications = state.notifications.slice(0, 400);
   }
 }
 
@@ -131,8 +159,36 @@ async function startServer() {
 
   app.post('/api/session/reset', (req, res) => {
     const sid = getOrIssueSessionId(req, res);
-    const state = resetSession(sid);
-    res.json(buildPayload(state));
+    const current = loadOrCreateSession(sid);
+    const requestedTerritory: TerritoryId =
+      req.body?.territory === 'jizzax'
+        ? 'jizzax'
+        : req.body?.territory === 'toshkent'
+          ? 'toshkent'
+          : current.territoryId ?? 'toshkent';
+    const state = resetSession(sid, requestedTerritory);
+    appendAuditLog(state, {
+      actorRole: 'admin',
+      action: 'SESSION_RESET',
+      entityType: 'tizim',
+      entityId: sid,
+      summaryUz: `Demo sessiya qayta tiklandi (hudud: ${requestedTerritory === 'jizzax' ? 'Jizzax pilot' : 'Toshkent pilot'}).`,
+    });
+    res.json(buildPayload(saveSession(state)));
+  });
+
+  app.post('/api/session/territory', (req, res) => {
+    const sid = getOrIssueSessionId(req, res);
+    const territory: TerritoryId = req.body?.territory === 'jizzax' ? 'jizzax' : 'toshkent';
+    const state = resetSession(sid, territory);
+    appendAuditLog(state, {
+      actorRole: 'admin',
+      action: 'TERRITORY_SWITCH',
+      entityType: 'hudud',
+      entityId: territory,
+      summaryUz: `Sintetik DEMO hudud almashtirildi: ${territory === 'jizzax' ? 'Jizzax shahri pilot ssenariysi' : 'Toshkent (Chilonzor/Yunusobod) pilot ssenariysi'}.`,
+    });
+    res.json(buildPayload(saveSession(state)));
   });
 
   // 2. Household (Aholi) endpoints
@@ -151,7 +207,63 @@ async function startServer() {
     }
 
     const now = new Date();
-    const deadline = new Date(now.getTime() + 6 * 3600 * 1000).toISOString();
+    const candidateDeadlineMs = now.getTime() + 6 * 3600 * 1000;
+    const existingHhDeadlineMs = Date.parse(household.mandatoryDeadline);
+    // NEVER extend an existing mandatory deadline when submitting a new household request
+    const effectiveDeadlineIso =
+      Number.isFinite(existingHhDeadlineMs) && existingHhDeadlineMs < candidateDeadlineMs
+        ? household.mandatoryDeadline
+        : new Date(candidateDeadlineMs).toISOString();
+
+    const street = state.streets.find((s) => s.id === household.streetId);
+    const cleanNotes = typeof notes === 'string' ? notes.trim().slice(0, 300) : '';
+
+    // Merge duplicate pending requests for the same household cleanly without extending deadline
+    const existingPending = state.requests.find(
+      (r) => r.householdId === household.id && r.status === 'Kutilmoqda'
+    );
+
+    if (existingPending) {
+      const mergedKg = Math.min(2000, existingPending.estimatedKg + Math.round(kg));
+      const existingReqDeadlineMs = Date.parse(existingPending.mandatoryDeadline);
+      const mergedDeadlineIso =
+        Number.isFinite(existingReqDeadlineMs) &&
+        existingReqDeadlineMs < Date.parse(effectiveDeadlineIso)
+          ? existingPending.mandatoryDeadline
+          : effectiveDeadlineIso;
+
+      existingPending.estimatedKg = mergedKg;
+      existingPending.quantityLabel = `${mergedKg} kg (birlashtirilgan so‘rov)`;
+      existingPending.mandatoryDeadline = mergedDeadlineIso;
+      if (cleanNotes) {
+        existingPending.notes = existingPending.notes
+          ? `${existingPending.notes} | Qo‘shimcha: ${cleanNotes}`.slice(0, 300)
+          : cleanNotes;
+      }
+
+      household.requiresPickup = true;
+      household.mandatoryDeadline = mergedDeadlineIso;
+
+      pushNotification(state, {
+        targetRole: 'dispetcher',
+        title: 'Aholi so‘rovi birlashtirildi',
+        message: `${street?.name ?? ''}, ${household.houseNumber}-uy (${household.ownerName}) mavjud kutilayotgan so‘roviga +${Math.round(kg)} kg qo‘shdi (jami: ${mergedKg} kg). Asl muddat saqlandi.`,
+        relatedId: existingPending.id,
+      });
+      appendAuditLog(state, {
+        actorRole: 'aholi',
+        action: 'REQUEST_MERGED',
+        entityType: 'sorov',
+        entityId: existingPending.id,
+        previousStatus: 'Kutilmoqda',
+        newStatus: 'Kutilmoqda',
+        summaryUz: `${household.code} (${household.ownerName}) takroriy so‘rovi birlashtirildi (jami ${mergedKg} kg, asl muddat uzaytirilmadi).`,
+      });
+
+      const saved = saveSession(state);
+      return res.status(200).json({ request: existingPending, merged: true, ...buildPayload(saved) });
+    }
+
     const newReq = {
       id: `req-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       householdId: household.id,
@@ -162,18 +274,18 @@ async function startServer() {
         typeof quantityLabel === 'string' && quantityLabel.trim()
           ? quantityLabel.trim().slice(0, 80)
           : `${Math.round(kg)} kg`,
-      notes: typeof notes === 'string' ? notes.trim().slice(0, 300) : '',
+      notes: cleanNotes,
       status: 'Kutilmoqda' as const,
-      mandatoryDeadline: deadline,
+      mandatoryDeadline: effectiveDeadlineIso,
       createdAt: now.toISOString(),
       source: 'HAQIQIY' as const,
+      measurementSource: 'TAXMINIY' as const,
     };
 
     state.requests.unshift(newReq);
     household.requiresPickup = true;
-    household.mandatoryDeadline = deadline;
+    household.mandatoryDeadline = effectiveDeadlineIso;
 
-    const street = state.streets.find((s) => s.id === household.streetId);
     pushNotification(state, {
       targetRole: 'dispetcher',
       title: 'Yangi aholi so‘rovi',
@@ -187,9 +299,17 @@ async function startServer() {
       message: `${newReq.estimatedKg} kg chiqindi olib ketish so‘rovingiz AI dispetcher navbatiga kiritildi.`,
       relatedId: newReq.id,
     });
+    appendAuditLog(state, {
+      actorRole: 'aholi',
+      action: 'REQUEST_CREATED',
+      entityType: 'sorov',
+      entityId: newReq.id,
+      newStatus: 'Kutilmoqda',
+      summaryUz: `${household.code} (${household.ownerName}) — ${newReq.estimatedKg} kg so‘rov yaratdi.`,
+    });
 
     const saved = saveSession(state);
-    res.status(201).json({ request: newReq, ...buildPayload(saved) });
+    res.status(201).json({ request: newReq, merged: false, ...buildPayload(saved) });
   });
 
   app.post('/api/requests/:id/confirm', (req, res) => {
@@ -203,9 +323,20 @@ async function startServer() {
       return res.status(400).json({ error: 'Faqat haydovchi tomonidan olib ketilgan so‘rovni tasdiqlash mumkin.' });
     }
 
+    const prevStatus = target.status;
     const nowIso = new Date().toISOString();
     target.status = 'Tasdiqlangan';
     target.confirmedByResidentAt = nowIso;
+    target.measurementSource = 'TASDIQLANGAN';
+
+    // Sync measurementSource on corresponding route stop
+    if (target.assignedRouteId) {
+      const rt = state.routes.find((r) => r.id === target.assignedRouteId);
+      const st = rt?.stops.find((s) => s.requestId === target.id || s.targetId === target.householdId);
+      if (st) {
+        st.measurementSource = 'TASDIQLANGAN';
+      }
+    }
 
     const hh = state.households.find((h) => h.id === target.householdId);
     if (hh) {
@@ -218,6 +349,15 @@ async function startServer() {
       title: 'Aholi yig‘imni tasdiqladi',
       message: `${hh?.ownerName ?? target.householdId} chiqindi olib ketilganini (${target.actualCollectedKg ?? target.estimatedKg} kg) tasdiqladi. Hisobotlar yangilandi.`,
       relatedId: target.id,
+    });
+    appendAuditLog(state, {
+      actorRole: 'aholi',
+      action: 'RESIDENT_CONFIRMED',
+      entityType: 'sorov',
+      entityId: target.id,
+      previousStatus: prevStatus,
+      newStatus: 'Tasdiqlangan',
+      summaryUz: `${hh?.code ?? target.householdId} yig‘imni (${target.actualCollectedKg ?? target.estimatedKg} kg) TASDIQLANGAN maqomida qabul qildi.`,
     });
 
     const saved = saveSession(state);
@@ -259,6 +399,9 @@ async function startServer() {
   app.post('/api/dispatcher/plan', async (req, res) => {
     const sid = getOrIssueSessionId(req, res);
     const state = loadOrCreateSession(sid);
+
+    // Regenerate recurring mandatory obligations before planning
+    regenerateRecurringObligations(state, Date.now());
 
     // Clear previous unapproved 'Taklif' proposals before re-generating cleanly
     const removedProposalIds = new Set(
@@ -324,13 +467,14 @@ async function startServer() {
       };
     } else {
       for (const route of plan.proposedRoutes) {
+        route.aiProvider = 'Deterministik';
         route.aiRiskAlerts = plan.warnings;
       }
       state.lastAiSummary = {
         generatedAt: new Date().toISOString(),
         provider: 'Deterministik',
-        headline: 'Sig‘imga mos deterministik reja tayyorlandi',
-        summary: `${plan.proposedRoutes.length} ta reys sig‘im cheklovi (3 200 kg) va majburiy muddatlar asosida hisoblandi.`,
+        headline: 'Deterministik reja tayyorlandi (Gemini zaxira rejimi)',
+        summary: `${plan.proposedRoutes.length} ta reys sig‘im cheklovi va majburiy muddatlar asosida deterministik algoritm bilan hisoblandi.`,
         riskAlerts: plan.warnings,
         efficiencyTip: 'Bir ko‘cha sig‘imdan oshganda poligonda yuk tushirishni reyslar orasida bajaring.',
         geminiError: geminiResult.errorMessage,
@@ -338,6 +482,14 @@ async function startServer() {
     }
 
     state.routes = [...plan.proposedRoutes, ...state.routes];
+    appendAuditLog(state, {
+      actorRole: 'dispetcher',
+      action: 'AI_PLAN_GENERATED',
+      entityType: 'marshrut',
+      entityId: plan.proposedRoutes[0]?.id ?? 'plan',
+      newStatus: 'Taklif',
+      summaryUz: `${plan.proposedRoutes.length} ta taklif reysi yaratildi (${geminiResult.ok ? 'Gemini AI tahlili' : 'Deterministik zaxira'}). Dispetcher tasdig‘i kutilmoqda.`,
+    });
     const saved = saveSession(state);
     res.json({ plan, geminiResult, ...buildPayload(saved) });
   });
@@ -380,10 +532,31 @@ async function startServer() {
     if (vehicle.status === 'Buzilgan' || vehicle.status === 'Tamirda') {
       return res.status(400).json({ error: `${vehicle.plateNumber} nosoz holatda. Boshqa texnika tanlang.` });
     }
+    const assignedDriver = route.driverId
+      ? state.drivers.find((d) => d.id === route.driverId)
+      : vehicle.driverId
+        ? state.drivers.find((d) => d.id === vehicle.driverId)
+        : undefined;
+    if (assignedDriver && assignedDriver.availability === 'DamOlishda') {
+      return res.status(400).json({
+        error: `Haydovchi ${assignedDriver.fullName} dam olishda. Tasdiqlashdan oldin boshqa haydovchi biriktiring.`,
+      });
+    }
     if (route.totalEstimatedKg > vehicle.capacityKg) {
       return res.status(400).json({
         error: `Marshrut yuklamasi (${route.totalEstimatedKg} kg) mashina sig‘imidan (${vehicle.capacityKg} kg) katta!`,
       });
+    }
+    // Geographic coverage check for regular municipal routes (recovery routes may borrow neighboring backup trucks)
+    if (!route.recoveryForRouteId && vehicle.assignedMahallaIds.length > 0 && route.stops.length > 0) {
+      const hasUncoveredMahalla = route.stops.some(
+        (s) => !vehicle.assignedMahallaIds.includes(s.mahallaId)
+      );
+      if (hasUncoveredMahalla) {
+        return res.status(400).json({
+          error: `${vehicle.plateNumber} texnikasi ushbu marshrutdagi barcha mahallalarga biriktirilmagan. Avtopark bo‘limidan hududni kengaytiring yoki mos mashina tanlang.`,
+        });
+      }
     }
 
     route.status = 'Tasdiqlangan';
@@ -430,6 +603,15 @@ async function startServer() {
       title: 'Yangi tasdiqlangan reys',
       message: `${route.code}: ${route.title} (${route.totalEstimatedKg.toLocaleString('uz-UZ')} kg) — ${vehicle.plateNumber} uchun tasdiqlandi.`,
       relatedId: route.id,
+    });
+    appendAuditLog(state, {
+      actorRole: 'dispetcher',
+      action: 'ROUTE_APPROVED',
+      entityType: 'marshrut',
+      entityId: route.id,
+      previousStatus: 'Taklif',
+      newStatus: 'Tasdiqlangan',
+      summaryUz: `${route.code} (${route.stops.length} ta nuqta, ${route.totalEstimatedKg} kg) ${vehicle.plateNumber} uchun tasdiqlandi.`,
     });
 
     const saved = saveSession(state);
@@ -489,8 +671,21 @@ async function startServer() {
     if (typeof driverId === 'string') {
       const drv = state.drivers.find((d) => d.id === driverId);
       if (!drv) return res.status(400).json({ error: 'Haydovchi topilmadi.' });
+      if (drv.availability === 'DamOlishda') {
+        return res.status(400).json({ error: `Haydovchi ${drv.fullName} dam olishda.` });
+      }
       route.driverId = drv.id;
     }
+
+    appendAuditLog(state, {
+      actorRole: 'dispetcher',
+      action: 'ROUTE_EDITED',
+      entityType: 'marshrut',
+      entityId: route.id,
+      previousStatus: route.status,
+      newStatus: route.status,
+      summaryUz: `${route.code} marshruti tahrirlandi (${route.stops.length} ta nuqta, ${route.totalEstimatedKg} kg).`,
+    });
 
     const saved = saveSession(state);
     res.json(buildPayload(saved));
@@ -543,6 +738,34 @@ async function startServer() {
     if (vehicle.status === 'Buzilgan' || vehicle.status === 'Tamirda') {
       return res.status(400).json({ error: 'Mashina nosoz holatda. Reysni boshlab bo‘lmaydi.' });
     }
+
+    // Prevent concurrent overlapping active trips for the same vehicle or same driver
+    const activeVehicleRoute = state.routes.find(
+      (r) => r.id !== route.id && r.vehicleId === vehicle.id && r.status === 'Jarayonda'
+    );
+    if (activeVehicleRoute) {
+      return res.status(409).json({
+        error: `${vehicle.plateNumber} mashinasi hozir ${activeVehicleRoute.code} reysini bajarmoqda. Bir vaqtda ikkita faol reysga ruxsat etilmaydi.`,
+      });
+    }
+
+    const driver = state.drivers.find((d) => d.id === route.driverId);
+    if (driver) {
+      if (driver.availability === 'DamOlishda') {
+        return res.status(400).json({
+          error: `Haydovchi ${driver.fullName} dam olishda. Reysni boshlashdan oldin boshqa haydovchi tayinlang.`,
+        });
+      }
+      const activeDriverRoute = state.routes.find(
+        (r) => r.id !== route.id && r.driverId === driver.id && r.status === 'Jarayonda'
+      );
+      if (activeDriverRoute) {
+        return res.status(409).json({
+          error: `Haydovchi ${driver.fullName} hozir ${activeDriverRoute.code} faol reysida. Avval joriy reysni yakunlang.`,
+        });
+      }
+    }
+
     if (vehicle.isFull || vehicle.currentLoadKg + route.totalEstimatedKg > vehicle.capacityKg) {
       return res.status(400).json({
         error: `Mashinada ${vehicle.currentLoadKg} kg yuk qolgan. Keyingi reysni boshlashdan oldin "Yuk tushirildi" amalini bajaring.`,
@@ -551,8 +774,17 @@ async function startServer() {
 
     route.status = 'Jarayonda';
     route.startedAt = new Date().toISOString();
-    const driver = state.drivers.find((d) => d.id === route.driverId);
     if (driver) driver.availability = 'Reysdagi';
+
+    appendAuditLog(state, {
+      actorRole: 'haydovchi',
+      action: 'ROUTE_STARTED',
+      entityType: 'marshrut',
+      entityId: route.id,
+      previousStatus: 'Tasdiqlangan',
+      newStatus: 'Jarayonda',
+      summaryUz: `${route.code} reysi ${vehicle.plateNumber} (${driver?.fullName ?? 'Haydovchi'}) bilan boshlandi.`,
+    });
 
     const saved = saveSession(state);
     res.json(buildPayload(saved));
@@ -593,6 +825,7 @@ async function startServer() {
     stop.status = 'Olindi';
     stop.actualKg = actualKg;
     stop.completedAt = nowIso;
+    stop.measurementSource = 'HAYDOVCHI_KIRITGAN';
 
     vehicle.currentLoadKg += actualKg;
     if (vehicle.currentLoadKg >= vehicle.capacityKg * 0.98) {
@@ -621,6 +854,7 @@ async function startServer() {
           reqItem.status = 'YigibOlingan';
           reqItem.actualCollectedKg = actualKg;
           reqItem.collectedAt = nowIso;
+          reqItem.measurementSource = 'HAYDOVCHI_KIRITGAN';
         }
       } else {
         // Ensure resident can confirm collection even if stop came from mandatory schedule
@@ -632,6 +866,7 @@ async function startServer() {
           existingReq.actualCollectedKg = actualKg;
           existingReq.collectedAt = nowIso;
           existingReq.assignedRouteId = route.id;
+          existingReq.measurementSource = 'HAYDOVCHI_KIRITGAN';
           stop.requestId = existingReq.id;
         } else {
           const createdReq = {
@@ -649,6 +884,7 @@ async function startServer() {
             collectedAt: nowIso,
             actualCollectedKg: actualKg,
             source: 'HAQIQIY' as const,
+            measurementSource: 'HAYDOVCHI_KIRITGAN' as const,
           };
           state.requests.unshift(createdReq);
           stop.requestId = createdReq.id;
@@ -875,39 +1111,105 @@ async function startServer() {
     }
 
     const recoveryPlan = buildBreakdownRecoveryProposals(state, route);
-    let notifiedHouseholdsCount = 0;
+    const notifiedHouseholdIds = new Set<string>();
 
-    // Notify affected households (up to 15 explicit notices to keep notification list responsive)
+    // Notify EVERY affected household on the broken route (no artificial 15-household cap)
     for (const rem of remainingStops) {
-      if (rem.kind === 'xonadon') {
-        notifiedHouseholdsCount += 1;
-        if (notifiedHouseholdsCount <= 15) {
-          pushNotification(state, {
-            targetRole: 'aholi',
-            householdId: rem.targetId,
-            title: 'Xizmat jadvali yangilandi (texnik nosozlik)',
-            message: `${vehicle.plateNumber} mashinasidagi texnik nosozlik sababli ${route.code} reysi zaxira texnikaga o‘tkazilmoqda. Asl majburiy muddatingiz saqlanib qoldi.`,
-            relatedId: route.id,
-          });
-        }
+      if (rem.kind === 'xonadon' && !notifiedHouseholdIds.has(rem.targetId)) {
+        notifiedHouseholdIds.add(rem.targetId);
+        pushNotification(state, {
+          targetRole: 'aholi',
+          householdId: rem.targetId,
+          title: 'Xizmat jadvali yangilandi (texnik nosozlik)',
+          message: `${vehicle.plateNumber} mashinasidagi texnik nosozlik sababli ${route.code} reysi zaxira texnikaga o‘tkazilmoqda. Asl majburiy muddatingiz saqlanib qoldi.`,
+          relatedId: route.id,
+        });
       }
     }
 
-    // Add multi-trip proposed recovery routes (requiring dispatcher approval!) OR place in urgent queue
-    if (recoveryPlan.proposedRecoveryRoutes.length > 0) {
-      state.routes = [...recoveryPlan.proposedRecoveryRoutes, ...state.routes];
+    // Also inspect & recover ALL other future approved ('Tasdiqlangan') trips assigned to this broken vehicle!
+    const affectedFutureRoutes = state.routes.filter(
+      (r) => r.id !== route.id && r.vehicleId === vehicle.id && r.status === 'Tasdiqlangan'
+    );
+    const extraRecoveryRoutes: RoutePlan[] = [];
+    const extraUrgentItems: AppState['urgentQueue'] = [];
+
+    for (const futureRoute of affectedFutureRoutes) {
+      const fRemaining = futureRoute.stops.filter((s) => s.status === 'Kutilmoqda');
+      for (const rem of fRemaining) {
+        rem.status = 'Bajarilmadi';
+        rem.notes = `Asosiy texnika (${vehicle.plateNumber}) nosozligi sababli saqlangan (${futureRoute.code})`;
+        if (rem.kind === 'xonadon') {
+          const hh = state.households.find((h) => h.id === rem.targetId);
+          if (hh) {
+            hh.requiresPickup = true;
+            hh.mandatoryDeadline = rem.mandatoryDeadline;
+          }
+          if (rem.requestId) {
+            const rq = state.requests.find((r) => r.id === rem.requestId);
+            if (rq) {
+              rq.status = 'Kutilmoqda';
+              rq.assignedRouteId = null;
+              rq.preservedFromRouteId = futureRoute.id;
+              rq.mandatoryDeadline = rem.mandatoryDeadline;
+            }
+          }
+          if (!notifiedHouseholdIds.has(rem.targetId)) {
+            notifiedHouseholdIds.add(rem.targetId);
+            pushNotification(state, {
+              targetRole: 'aholi',
+              householdId: rem.targetId,
+              title: 'Rejalashtirilgan reys zaxiraga o‘tkazilmoqda',
+              message: `${vehicle.plateNumber} nosozligi sababli navbatdagi ${futureRoute.code} reysi zaxira texnikaga qayta biriktirilmoqda. Asl muddatingiz saqlandi.`,
+              relatedId: futureRoute.id,
+            });
+          }
+        } else if (rem.kind === 'biznes') {
+          const cnt = state.contracts.find((c) => c.id === rem.targetId);
+          if (cnt) {
+            cnt.requiresPickup = true;
+            cnt.nextMandatoryDeadline = rem.mandatoryDeadline;
+          }
+        }
+      }
+      const futureRecovery = buildBreakdownRecoveryProposals(state, futureRoute);
+      extraRecoveryRoutes.push(...futureRecovery.proposedRecoveryRoutes);
+      extraUrgentItems.push(...futureRecovery.urgentQueueItems);
+
+      futureRoute.status = 'Buzilgan';
+      futureRoute.breakdownInfo = {
+        reportedAt: new Date().toISOString(),
+        reason: `${vehicle.plateNumber} mashinasining ${route.code} reysidagi nosozligi tufayli to‘xtatildi`,
+        preservedStopCount: 0,
+        remainingStopCount: fRemaining.length,
+        remainingWeightKg: fRemaining.reduce((sum, s) => sum + s.estimatedKg, 0),
+        recommendedVehicleIds: futureRecovery.recommendations.map((r) => r.vehicle.id),
+        proposedRecoveryRouteIds: futureRecovery.proposedRecoveryRoutes.map((r) => r.id),
+        affectedHouseholdsNotifiedCount: fRemaining.filter((s) => s.kind === 'xonadon').length,
+        placedInUrgentQueueCount: futureRecovery.urgentQueueItems.length,
+      };
     }
-    if (recoveryPlan.urgentQueueItems.length > 0) {
+
+    const allProposedRecovery = [...recoveryPlan.proposedRecoveryRoutes, ...extraRecoveryRoutes];
+    const allUrgentItems = [...recoveryPlan.urgentQueueItems, ...extraUrgentItems];
+
+    // Add multi-trip proposed recovery routes (requiring dispatcher approval!) OR place in urgent queue
+    if (allProposedRecovery.length > 0) {
+      state.routes = [...allProposedRecovery, ...state.routes];
+    }
+    if (allUrgentItems.length > 0) {
       const existingUnresolvedKeys = new Set(
         state.urgentQueue.filter((u) => !u.resolvedRouteId).map((u) => `${u.kind}:${u.targetId}`)
       );
-      const freshUrgent = recoveryPlan.urgentQueueItems.filter(
+      const freshUrgent = allUrgentItems.filter(
         (u) => !existingUnresolvedKeys.has(`${u.kind}:${u.targetId}`)
       );
       if (freshUrgent.length > 0) {
         state.urgentQueue = [...freshUrgent, ...state.urgentQueue];
       }
     }
+
+    const notifiedHouseholdsCount = notifiedHouseholdIds.size;
 
     route.status = 'Buzilgan';
     route.breakdownInfo = {
@@ -919,20 +1221,31 @@ async function startServer() {
       recommendedVehicleIds: recoveryPlan.recommendations.map((r) => r.vehicle.id),
       proposedRecoveryRouteIds: recoveryPlan.proposedRecoveryRoutes.map((r) => r.id),
       affectedHouseholdsNotifiedCount: notifiedHouseholdsCount,
-      placedInUrgentQueueCount: recoveryPlan.urgentQueueItems.length,
+      placedInUrgentQueueCount: allUrgentItems.length,
     };
 
     pushNotification(state, {
       targetRole: 'dispetcher',
       title: `Texnika buzildi: ${vehicle.plateNumber}`,
-      message: `${completedStops.length} ta bajarilgan nuqta saqlandi, ${notifiedHouseholdsCount} ta xonadon ogohlantirildi. ${recoveryPlan.summaryMessage}`,
+      message: `${completedStops.length} ta bajarilgan nuqta saqlandi, ${notifiedHouseholdsCount} ta xonadon to‘liq ogohlantirildi${affectedFutureRoutes.length > 0 ? `, +${affectedFutureRoutes.length} ta keyingi tasdiqlangan reys qayta taqsimlandi` : ''}. ${recoveryPlan.summaryMessage}`,
       relatedId: route.id,
+    });
+    appendAuditLog(state, {
+      actorRole: 'haydovchi',
+      action: 'BREAKDOWN_REPORTED',
+      entityType: 'marshrut',
+      entityId: route.id,
+      previousStatus: 'Jarayonda',
+      newStatus: 'Buzilgan',
+      summaryUz: `${vehicle.plateNumber} buzildi: ${completedStops.length} bajarilgan nuqta saqlandi, ${notifiedHouseholdsCount} xonadon ogohlantirildi, ${affectedFutureRoutes.length} keyingi reys qayta ishlandi, ${allProposedRecovery.length} zaxira reys taklif qilindi.`,
     });
 
     const saved = saveSession(state);
     res.json({
       recommendations: recoveryPlan.recommendations,
       recoveryPlan,
+      affectedFutureRoutesCount: affectedFutureRoutes.length,
+      notifiedHouseholdsCount,
       ...buildPayload(saved),
     });
   });
@@ -1388,19 +1701,65 @@ async function startServer() {
     if (vehicle.status === 'Buzilgan' || vehicle.status === 'Tamirda') {
       return res.status(400).json({ error: 'Tanlangan maxsus texnika nosoz holatda.' });
     }
-    if (order.estimatedKg > vehicle.capacityKg) {
-      return res.status(400).json({ error: 'Buyurtma vazni maxsus texnika sig‘imidan katta.' });
+    const remainingCapacityKg = Math.max(0, vehicle.capacityKg - vehicle.currentLoadKg);
+    if (vehicle.isFull || order.estimatedKg > remainingCapacityKg) {
+      return res.status(400).json({
+        error: `Maxsus texnikada bo‘sh yuk sig‘imi yetarli emas! Bo‘sh sig‘im: ${remainingCapacityKg} kg, buyurtma: ${order.estimatedKg} kg. Avval yukni tushiring yoki kattaroq maxsus texnika tanlang.`,
+      });
+    }
+
+    // Validate driver eligibility (assigned or requested driver must hold C/CE license, be available, and not on conflicting active route)
+    const driverIdToCheck =
+      typeof req.body?.driverId === 'string' && req.body.driverId.trim()
+        ? req.body.driverId.trim()
+        : vehicle.driverId;
+    const assignedDriver = driverIdToCheck
+      ? state.drivers.find((d) => d.id === driverIdToCheck)
+      : undefined;
+    if (!assignedDriver) {
+      return res.status(400).json({
+        error: `${vehicle.plateNumber} maxsus texnikasiga malakali haydovchi biriktirilmagan. Avtopark bo‘limida haydovchi biriktiring.`,
+      });
+    }
+    if (assignedDriver.availability === 'DamOlishda') {
+      return res.status(400).json({
+        error: `Haydovchi ${assignedDriver.fullName} dam olishda — maxsus topshiriqqa tayinlab bo‘lmaydi.`,
+      });
+    }
+    if (!/\b(C|CE)\b/i.test(assignedDriver.licenseCategory)) {
+      return res.status(400).json({
+        error: `Haydovchi ${assignedDriver.fullName} toifasi (${assignedDriver.licenseCategory}) og‘ir maxsus texnika (C / CE) uchun yetarli emas.`,
+      });
+    }
+    const conflictingRoute = state.routes.find(
+      (r) =>
+        r.status === 'Jarayonda' &&
+        (r.vehicleId === vehicle.id || r.driverId === assignedDriver.id)
+    );
+    if (conflictingRoute) {
+      return res.status(409).json({
+        error: `Texnika yoki haydovchi hozir ${conflictingRoute.code} faol reysida band.`,
+      });
     }
 
     order.assignedVehicleId = vehicle.id;
-    order.assignedDriverId = vehicle.driverId;
+    order.assignedDriverId = assignedDriver.id;
     order.status = 'Tayinlandi';
 
     pushNotification(state, {
       targetRole: 'haydovchi',
       title: 'Maxsus chiqindi topshirig‘i',
-      message: `${vehicle.plateNumber}: ${order.requesterName} (${order.address}) — ${order.estimatedKg} kg ${order.wasteType === 'Qurilish' ? 'qurilish' : 'yirik gabaritli'} chiqindi.`,
+      message: `${vehicle.plateNumber} (${assignedDriver.fullName}): ${order.requesterName} (${order.address}) — ${order.estimatedKg} kg ${order.wasteType === 'Qurilish' ? 'qurilish' : 'yirik gabaritli'} chiqindi.`,
       relatedId: order.id,
+    });
+    appendAuditLog(state, {
+      actorRole: 'dispetcher',
+      action: 'SPECIAL_ORDER_ASSIGNED',
+      entityType: 'maxsus',
+      entityId: order.id,
+      previousStatus: 'QabulQilindi',
+      newStatus: 'Tayinlandi',
+      summaryUz: `Maxsus buyurtma (${order.estimatedKg} kg) ${vehicle.plateNumber} va haydovchi ${assignedDriver.fullName} (${assignedDriver.licenseCategory}) ga tayinlandi.`,
     });
 
     const saved = saveSession(state);
@@ -2723,6 +3082,261 @@ async function startServer() {
     }
 
     res.json(buildPayload(saveSession(state)));
+  });
+
+  // 20. Gemini AI Operational Status & Model Configuration
+  app.get('/api/ai/status', (_req, res) => {
+    res.json({ aiStatus: getGeminiOperationalStatus() });
+  });
+
+  app.patch('/api/ai/config', (req, res) => {
+    const sid = getOrIssueSessionId(req, res);
+    const state = loadOrCreateSession(sid);
+    const { activeModel, cacheEnabled, clearCache } = req.body ?? {};
+    const aiStatus = updateGeminiConfig({
+      activeModel: typeof activeModel === 'string' ? activeModel : undefined,
+      cacheEnabled: typeof cacheEnabled === 'boolean' ? cacheEnabled : undefined,
+      clearCache: clearCache === true,
+    });
+    appendAuditLog(state, {
+      actorRole: 'dispetcher',
+      action: 'AI_CONFIG_UPDATED',
+      entityType: 'tizim',
+      entityId: aiStatus.activeModel,
+      summaryUz: `AI modeli sozlandi: ${aiStatus.activeModel}, kesh: ${aiStatus.cacheEnabled ? 'yoqilgan' : 'o‘chirilgan'}.`,
+    });
+    res.json(buildPayload(saveSession(state)));
+  });
+
+  // 21. Service Transparency & Resident Dispute Workflow
+  app.post('/api/disputes', (req, res) => {
+    const sid = getOrIssueSessionId(req, res);
+    const state = loadOrCreateSession(sid);
+    const { householdId, requestId, routeId, stopId, reason, description } = req.body ?? {};
+
+    const hh = state.households.find((h) => h.id === householdId);
+    if (!hh) return res.status(400).json({ error: 'Xonadon topilmadi.' });
+    if (typeof reason !== 'string' || reason.trim().length < 5) {
+      return res.status(400).json({ error: 'E’tiroz sababini kamida 5 ta belgi bilan yozing.' });
+    }
+
+    const nowIso = new Date().toISOString();
+    const reqItem = requestId ? state.requests.find((r) => r.id === requestId) : undefined;
+    const cleanReason = reason.trim().slice(0, 400);
+    const cleanDesc =
+      typeof description === 'string' && description.trim()
+        ? description.trim().slice(0, 500)
+        : cleanReason;
+
+    const dispute: ServiceDispute = {
+      id: `dsp-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+      householdId: hh.id,
+      requestId: reqItem?.id ?? null,
+      routeId: typeof routeId === 'string' ? routeId : reqItem?.assignedRouteId ?? null,
+      stopId: typeof stopId === 'string' ? stopId : null,
+      reason: cleanReason,
+      description: cleanDesc,
+      status: 'Ochiq',
+      evidenceRequestNote: null,
+      dispatcherResolutionNote: null,
+      correctiveRequestId: null,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      resolvedAt: null,
+      source: 'HAQIQIY',
+    };
+
+    if (!Array.isArray(state.disputes)) state.disputes = [];
+    state.disputes.unshift(dispute);
+    if (reqItem) {
+      reqItem.disputeId = dispute.id;
+    }
+
+    pushNotification(state, {
+      targetRole: 'dispetcher',
+      title: 'Yangi xizmat e’tirozi (nizo)',
+      message: `${hh.ownerName} (${hh.code}): "${dispute.reason.slice(0, 100)}" — tekshiruv yoki qayta xizmat talab etiladi.`,
+      relatedId: dispute.id,
+    });
+    pushNotification(state, {
+      targetRole: 'admin',
+      title: 'Aholi e’tiroz bildirdi',
+      message: `${hh.ownerName} (${hh.code}) haydovchi tasdig‘i yuzasidan nizo ochdi.`,
+      relatedId: dispute.id,
+    });
+    appendAuditLog(state, {
+      actorRole: 'aholi',
+      action: 'DISPUTE_OPENED',
+      entityType: 'nizo',
+      entityId: dispute.id,
+      newStatus: 'Ochiq',
+      summaryUz: `${hh.code} (${hh.ownerName}) xizmat bo‘yicha nizo ochdi: ${dispute.reason.slice(0, 90)}`,
+    });
+
+    res.status(201).json({ dispute, ...buildPayload(saveSession(state)) });
+  });
+
+  app.patch('/api/disputes/:id', (req, res) => {
+    const sid = getOrIssueSessionId(req, res);
+    const state = loadOrCreateSession(sid);
+    const dispute = (state.disputes ?? []).find((d) => d.id === req.params.id);
+    if (!dispute) return res.status(404).json({ error: 'E’tiroz topilmadi.' });
+
+    const { status, dispatcherNote, dispatcherResolutionNote, assignCorrectiveService } = req.body ?? {};
+    const validStatuses: DisputeStatus[] = [
+      'Ochiq',
+      'DalilSoraldi',
+      'TuzatuvchiReys',
+      'HalQilindi',
+    ];
+
+    const prevStatus = dispute.status;
+    if (status && validStatuses.includes(status)) {
+      dispute.status = status as DisputeStatus;
+    }
+    const resolvedNoteText =
+      typeof dispatcherResolutionNote === 'string' && dispatcherResolutionNote.trim()
+        ? dispatcherResolutionNote.trim().slice(0, 350)
+        : typeof dispatcherNote === 'string' && dispatcherNote.trim()
+          ? dispatcherNote.trim().slice(0, 350)
+          : null;
+
+    if (resolvedNoteText) {
+      dispute.dispatcherResolutionNote = resolvedNoteText;
+    }
+    if (dispute.status === 'DalilSoraldi') {
+      dispute.evidenceRequestNote =
+        resolvedNoteText ?? 'Haydovchidan GPS va foto-dalil taqdim etish so‘raldi.';
+    }
+    dispute.updatedAt = new Date().toISOString();
+
+    const hh = state.households.find((h) => h.id === dispute.householdId);
+    if ((dispute.status === 'TuzatuvchiReys' || assignCorrectiveService === true) && hh) {
+      dispute.status = 'TuzatuvchiReys';
+      // Re-queue corrective priority pickup preserving earliest deadline
+      const nowIso = new Date().toISOString();
+      const urgentDeadline = new Date(Date.now() + 2 * 3600 * 1000).toISOString();
+      const corrReq = {
+        id: `req-corr-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        householdId: hh.id,
+        mahallaId: hh.mahallaId,
+        streetId: hh.streetId,
+        estimatedKg: Math.max(25, hh.avgWasteKg),
+        quantityLabel: `${Math.max(25, hh.avgWasteKg)} kg (qayta xizmat)`,
+        notes: `E’tiroz (${dispute.id}) asosida tayinlangan tuzatuvchi yig‘im: ${dispute.dispatcherResolutionNote ?? dispute.reason}`,
+        status: 'Kutilmoqda' as const,
+        mandatoryDeadline:
+          Date.parse(hh.mandatoryDeadline) < Date.parse(urgentDeadline)
+            ? hh.mandatoryDeadline
+            : urgentDeadline,
+        createdAt: nowIso,
+        source: 'HAQIQIY' as const,
+        measurementSource: 'TAXMINIY' as const,
+      };
+      state.requests.unshift(corrReq);
+      hh.requiresPickup = true;
+      dispute.correctiveRequestId = corrReq.id;
+
+      pushNotification(state, {
+        targetRole: 'aholi',
+        householdId: hh.id,
+        title: 'Qayta xizmat tayinlandi',
+        message: `E’tirozingiz qabul qilindi. Xonadoningiz uchun ustuvor qayta yig‘im navbatga qo‘shildi (${corrReq.id}).`,
+        relatedId: dispute.id,
+      });
+    } else if (hh) {
+      pushNotification(state, {
+        targetRole: 'aholi',
+        householdId: hh.id,
+        title: `E’tiroz holati yangilandi`,
+        message: `E’tirozingiz "${dispute.status}" holatiga o‘tkazildi.${dispute.dispatcherResolutionNote ? ` Izoh: ${dispute.dispatcherResolutionNote}` : ''}`,
+        relatedId: dispute.id,
+      });
+    }
+
+    if (dispute.status === 'HalQilindi') {
+      dispute.resolvedAt = new Date().toISOString();
+    }
+
+    appendAuditLog(state, {
+      actorRole: 'dispetcher',
+      action: 'DISPUTE_UPDATED',
+      entityType: 'nizo',
+      entityId: dispute.id,
+      previousStatus: prevStatus,
+      newStatus: dispute.status,
+      summaryUz: `E’tiroz (${dispute.id}) holati ${prevStatus} → ${dispute.status} ga o‘zgartirildi.`,
+    });
+
+    res.json({ dispute, ...buildPayload(saveSession(state)) });
+  });
+
+  // 22. Verified Pilot Field Interview Logging (Zero Pre-Fabricated Entries)
+  app.post('/api/pilot/interviews', (req, res) => {
+    const sid = getOrIssueSessionId(req, res);
+    const state = loadOrCreateSession(sid);
+    const body = req.body ?? {};
+    const respondentRole = body.respondentRole ?? body.intervieweeRole;
+    const district = body.district ?? body.organizationOrMahalla;
+    const date = body.date ?? body.dateIso;
+    const keyFindingUz = body.keyFindingUz ?? body.summaryUz;
+    const verifiedBy = body.verifiedBy;
+
+    if (typeof respondentRole !== 'string' || respondentRole.trim().length < 2) {
+      return res.status(400).json({ error: 'Suhbatdosh rolini kiriting.' });
+    }
+    if (typeof district !== 'string' || district.trim().length < 2) {
+      return res.status(400).json({ error: 'Tashkilot yoki mahalla nomini kiriting.' });
+    }
+    if (typeof keyFindingUz !== 'string' || keyFindingUz.trim().length < 10) {
+      return res.status(400).json({ error: 'Suhbat xulosasi kamida 10 ta belgidan iborat bo‘lishi kerak.' });
+    }
+
+    const record = {
+      id: `int-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+      respondentRole: respondentRole.trim().slice(0, 80),
+      district: district.trim().slice(0, 120),
+      date: typeof date === 'string' && date.trim() ? date.trim().slice(0, 20) : new Date().toISOString().slice(0, 10),
+      keyFindingUz: keyFindingUz.trim().slice(0, 500),
+      verifiedBy: typeof verifiedBy === 'string' && verifiedBy.trim() ? verifiedBy.trim().slice(0, 80) : 'Pilot jamoasi',
+      createdAt: new Date().toISOString(),
+    };
+
+    if (!Array.isArray(state.pilotInterviews)) state.pilotInterviews = [];
+    state.pilotInterviews.unshift(record);
+
+    appendAuditLog(state, {
+      actorRole: 'admin',
+      action: 'PILOT_INTERVIEW_RECORDED',
+      entityType: 'tizim',
+      entityId: record.id,
+      summaryUz: `Tasdiqlangan pilot suhbati kiritildi: ${record.respondentRole} (${record.district}) — ${record.verifiedBy}.`,
+    });
+
+    res.status(201).json({ record, ...buildPayload(saveSession(state)) });
+  });
+
+  // 23. Admin Backup & Recovery Snapshot Export
+  app.get('/api/admin/backup', (req, res) => {
+    const sid = getOrIssueSessionId(req, res);
+    const state = loadOrCreateSession(sid);
+    appendAuditLog(state, {
+      actorRole: 'admin',
+      action: 'BACKUP_EXPORTED',
+      entityType: 'tizim',
+      entityId: sid,
+      summaryUz: `Sessiya zaxira nusxasi (JSON) yuklab olindi (${state.territoryId}).`,
+    });
+    saveSession(state);
+    const filename = `olibket-backup-${state.territoryId}-${new Date().toISOString().slice(0, 10)}.json`;
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    res.send(JSON.stringify({ exportedAt: new Date().toISOString(), environment: 'DEMO_ISOLATED_SESSION', state }, null, 2));
+  });
+
+  // Never let unmatched /api/* routes fall through to SPA index.html (which would return 200 HTML)
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'API yo‘nalishi topilmadi.' });
   });
 
   app.get('/health', (_req, res) => {

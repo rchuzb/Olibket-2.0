@@ -1,10 +1,11 @@
-import type { AppState } from '../shared/types';
+import type { AppState, DisputeStatus, GeminiAiStatus, TerritoryId } from '../shared/types';
 import type { AnalyticsSnapshot } from '../shared/analytics';
 
 export interface StateEnvelope {
   state: AppState;
   analytics: AnalyticsSnapshot;
   pendingObligationsCount: number;
+  aiStatus?: GeminiAiStatus;
   [key: string]: unknown;
 }
 
@@ -38,16 +39,35 @@ async function requestJson<T>(
     body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
   });
 
-  const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+  const contentType = res.headers.get('content-type') ?? '';
+  const rawText = await res.text();
+  let data: Record<string, unknown> | null = null;
+  if (rawText.trim()) {
+    try {
+      const parsed: unknown = JSON.parse(rawText);
+      if (parsed && typeof parsed === 'object') {
+        data = parsed as Record<string, unknown>;
+      }
+    } catch {
+      data = null;
+    }
+  }
+
   if (!res.ok) {
     const errMsg =
-      typeof data.error === 'string' && data.error.trim()
+      data && typeof data.error === 'string' && data.error.trim()
         ? data.error
         : `Server xatosi (${res.status})`;
     throw new Error(errMsg);
   }
 
-  if (data && typeof data === 'object' && 'state' in data) {
+  if (!data || (!contentType.includes('application/json') && Object.keys(data).length === 0)) {
+    throw new Error(
+      'Server kutilgan JSON ma’lumotini qaytarmadi. Iltimos, sahifani yangilab qayta urinib ko‘ring.'
+    );
+  }
+
+  if ('state' in data) {
     const st = data.state as AppState | undefined;
     if (st?.sessionId) {
       memorySessionId = st.sessionId;
@@ -57,9 +77,46 @@ async function requestJson<T>(
   return data as T;
 }
 
+function isValidStateEnvelope(payload: unknown): payload is StateEnvelope {
+  if (!payload || typeof payload !== 'object') return false;
+  const candidate = payload as Partial<StateEnvelope>;
+  return Boolean(
+    candidate.state &&
+      typeof candidate.state === 'object' &&
+      Array.isArray(candidate.state.households) &&
+      Array.isArray(candidate.state.vehicles)
+  );
+}
+
+async function requestStateEnvelope<T extends StateEnvelope = StateEnvelope>(
+  url: string,
+  options: {
+    method?: 'GET' | 'POST' | 'PATCH';
+    body?: unknown;
+    extraHeaders?: Record<string, string>;
+  } = {}
+): Promise<T> {
+  const data = await requestJson<T>(url, options);
+  if (!isValidStateEnvelope(data)) {
+    throw new Error(
+      'Sessiya holati to‘liq yuklanmadi (state topilmadi). Qayta urinib ko‘ring.'
+    );
+  }
+  return data;
+}
+
 export const api = {
-  getState: () => requestJson<StateEnvelope>('/api/state'),
-  resetSession: () => requestJson<StateEnvelope>('/api/session/reset', { method: 'POST', body: {} }),
+  getState: () => requestStateEnvelope<StateEnvelope>('/api/state'),
+  resetSession: (territory?: TerritoryId) =>
+    requestStateEnvelope<StateEnvelope>('/api/session/reset', {
+      method: 'POST',
+      body: territory ? { territory } : {},
+    }),
+  switchTerritory: (territory: TerritoryId) =>
+    requestStateEnvelope<StateEnvelope>('/api/session/territory', {
+      method: 'POST',
+      body: { territory },
+    }),
 
   // Household
   createRequest: (payload: {
@@ -547,4 +604,48 @@ export const api = {
       method: 'PATCH',
       body: payload,
     }),
+
+  // Gemini AI Status & Configuration
+  getAiStatus: () => requestJson<{ aiStatus: GeminiAiStatus }>('/api/ai/status'),
+  updateAiConfig: (payload: {
+    activeModel?: string;
+    cacheEnabled?: boolean;
+    clearCache?: boolean;
+  }) => requestStateEnvelope<StateEnvelope & { aiStatus: GeminiAiStatus }>('/api/ai/config', {
+    method: 'PATCH',
+    body: payload,
+  }),
+
+  // Resident Service Disputes
+  createDispute: (payload: {
+    householdId: string;
+    requestId?: string | null;
+    routeId?: string | null;
+    stopId?: string | null;
+    reason: string;
+  }) => requestStateEnvelope<StateEnvelope>('/api/disputes', { method: 'POST', body: payload }),
+
+  updateDispute: (
+    disputeId: string,
+    payload: {
+      status?: DisputeStatus;
+      dispatcherNote?: string;
+      assignCorrectiveService?: boolean;
+    }
+  ) =>
+    requestStateEnvelope<StateEnvelope>(`/api/disputes/${encodeURIComponent(disputeId)}`, {
+      method: 'PATCH',
+      body: payload,
+    }),
+
+  // Pilot Field Interview Verification Log
+  addPilotInterview: (payload: {
+    intervieweeRole: string;
+    organizationOrMahalla: string;
+    dateIso?: string;
+    summaryUz: string;
+    verifiedBy?: string;
+  }) => requestStateEnvelope<StateEnvelope>('/api/pilot/interviews', { method: 'POST', body: payload }),
+
+  backupDownloadUrl: () => '/api/admin/backup',
 };

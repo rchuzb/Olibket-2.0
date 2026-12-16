@@ -5,6 +5,8 @@ export interface AnalyticsSnapshot {
   completedTripsActual: number;
   completedTripsDemo: number;
   actualMeasuredWeightKg: number;
+  driverReportedWeightKg: number;
+  confirmedWeightKg: number;
   weighbridgeActualNetKg: number;
   weighbridgeDemoNetKg: number;
   estimatedActiveWeightKg: number;
@@ -14,10 +16,13 @@ export interface AnalyticsSnapshot {
   serviceCoveragePercent: number;
   confirmedResidentCollections: number;
   pendingRequestsCount: number;
+  openDisputesCount: number;
+  auditLogCount: number;
   activeBusinessContractsCount: number;
   completedSpecialOrdersCount: number;
   totalFuelConsumedL: number;
   actualFuelConsumedL: number;
+  estimatedFuelTaxminiyL: number;
   demoFuelConsumedL: number;
   estimatedUnoptimizedFuelL: number;
   estimatedFuelSavedL: number;
@@ -41,10 +46,16 @@ export function computeAnalytics(state: AppState): AnalyticsSnapshot {
   const completedActual = completedRoutes.filter((r) => r.source === 'HAQIQIY');
   const completedDemo = completedRoutes.filter((r) => r.source === 'DEMO');
 
-  // Actual measured kg: collected stops on real routes + completed special waste actuals
+  // Strictly separate driver-reported weight, resident/customer-confirmed weight, weighbridge net weight, and DEMO baseline
   let actualMeasuredWeightKg = 0;
+  let driverReportedWeightKg = 0;
+  let confirmedWeightKg = 0;
   let demoBaselineWeightKg = 0;
   let estimatedActiveWeightKg = 0;
+
+  const confirmedReqIds = new Set(
+    state.requests.filter((r) => r.status === 'Tasdiqlangan').map((r) => r.id)
+  );
 
   for (const route of state.routes) {
     if (route.source === 'DEMO') {
@@ -52,7 +63,12 @@ export function computeAnalytics(state: AppState): AnalyticsSnapshot {
     } else {
       for (const stop of route.stops) {
         if (stop.status === 'Olindi') {
-          actualMeasuredWeightKg += stop.actualKg ?? stop.estimatedKg;
+          const w = stop.actualKg ?? stop.estimatedKg;
+          actualMeasuredWeightKg += w;
+          driverReportedWeightKg += w;
+          if (stop.requestId && confirmedReqIds.has(stop.requestId)) {
+            confirmedWeightKg += w;
+          }
         } else if (route.status === 'Tasdiqlangan' || route.status === 'Jarayonda' || route.status === 'Taklif') {
           estimatedActiveWeightKg += stop.estimatedKg;
         }
@@ -62,7 +78,12 @@ export function computeAnalytics(state: AppState): AnalyticsSnapshot {
 
   for (const sp of state.specialOrders) {
     if (sp.status === 'Yakunlandi' || sp.status === 'Tasdiqlangan') {
-      actualMeasuredWeightKg += sp.actualKg ?? sp.estimatedKg;
+      const w = sp.actualKg ?? sp.estimatedKg;
+      actualMeasuredWeightKg += w;
+      driverReportedWeightKg += w;
+      if (sp.status === 'Tasdiqlangan') {
+        confirmedWeightKg += w;
+      }
     }
   }
 
@@ -151,11 +172,16 @@ export function computeAnalytics(state: AppState): AnalyticsSnapshot {
     };
   });
 
+  const openDisputesCount = (state.disputes ?? []).filter((d) => d.status !== 'HalQilindi').length;
+  const auditLogCount = (state.auditLogs ?? []).length;
+
   return {
     completedTripsTotal: completedRoutes.length,
     completedTripsActual: completedActual.length,
     completedTripsDemo: completedDemo.length,
     actualMeasuredWeightKg,
+    driverReportedWeightKg,
+    confirmedWeightKg,
     weighbridgeActualNetKg,
     weighbridgeDemoNetKg,
     estimatedActiveWeightKg,
@@ -165,10 +191,13 @@ export function computeAnalytics(state: AppState): AnalyticsSnapshot {
     serviceCoveragePercent,
     confirmedResidentCollections,
     pendingRequestsCount,
+    openDisputesCount,
+    auditLogCount,
     activeBusinessContractsCount,
     completedSpecialOrdersCount,
     totalFuelConsumedL,
     actualFuelConsumedL,
+    estimatedFuelTaxminiyL: actualFuelConsumedL,
     demoFuelConsumedL,
     estimatedUnoptimizedFuelL,
     estimatedFuelSavedL,

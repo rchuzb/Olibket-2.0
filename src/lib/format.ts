@@ -4,8 +4,10 @@ import type {
   ContractFrequency,
   ContractStatus,
   DataSourceTag,
+  DisputeStatus,
   DriverAvailability,
   EnterpriseStaffRole,
+  GeminiOperatingMode,
   MaintenanceRecordType,
   RequestStatus,
   RoleId,
@@ -69,6 +71,10 @@ export const VIEW_LABELS: Record<AppViewId, string> = {
   enterprise: 'Korxona boshqaruvi (SaaS)',
   telegram: 'Telegram Mini App',
   'gov-integration': 'Davlat tizimlari integratsiyasi',
+  'roi-calculator': 'Korxona uchun iqtisodiy samaradorlik',
+  'business-model': 'Biznes modeli',
+  'pilot-evidence': 'Pilot va gipoteza natijalari',
+  'hackathon-demo': 'Xakaton demo',
 };
 
 export const MAINTENANCE_TYPE_LABELS: Record<MaintenanceRecordType, string> = {
@@ -160,10 +166,26 @@ export const COMPLAINT_STATUS_LABELS: Record<ComplaintStatus, string> = {
   HalQilindi: 'Hal qilindi',
 };
 
+export const DISPUTE_STATUS_LABELS: Record<DisputeStatus, string> = {
+  Ochiq: 'Ochiq e’tiroz',
+  DalilSoraldi: 'Haydovchidan dalil so‘raldi',
+  TuzatuvchiReys: 'Qayta xizmat tayinlandi',
+  HalQilindi: 'Hal qilindi',
+};
+
+export const GEMINI_MODE_LABELS: Record<GeminiOperatingMode, string> = {
+  GEMINI_FAOL: 'Gemini AI faol',
+  KVOTA_CHEKLANGAN: 'Gemini kvota cheklovi (429) — zaxira faol',
+  DETERMINISTIK_ZAXIRA: 'Deterministik zaxira rejimi',
+};
+
 export const DATA_SOURCE_LABELS: Record<DataSourceTag, string> = {
-  HAQIQIY: 'Haqiqiy o‘lchov',
-  TAXMINIY: 'Taxminiy hisob',
-  DEMO: 'DEMO yozuv',
+  HAQIQIY: 'HAQIQIY — tasdiqlangan o‘lchov',
+  TAXMINIY: 'TAXMINIY — hisoblangan baho',
+  PROGNOZ: 'PROGNOZ — modellashtirilgan bashorat',
+  DEMO: 'DEMO — sintetik sinov ma’lumoti',
+  HAYDOVCHI_KIRITGAN: 'HAYDOVCHI KIRITGAN — tasdiq kutilmoqda',
+  TASDIQLANGAN: 'TASDIQLANGAN — aholi / mijoz tasdiqlagan',
 };
 
 export function statusTone(status: string): string {
@@ -191,6 +213,12 @@ export function statusTone(status: string): string {
     case 'Yaqinlashmoqda':
     case 'TaklifQilingan':
       return 'text-amber-700 font-medium';
+    case 'DalilSoraldi':
+    case 'TuzatuvchiReys':
+    case 'KVOTA_CHEKLANGAN':
+      return 'text-amber-700 font-medium';
+    case 'GEMINI_FAOL':
+      return 'text-emerald-700 font-medium';
     case 'Buzilgan':
     case 'Tamirda':
     case 'RadEtilgan':

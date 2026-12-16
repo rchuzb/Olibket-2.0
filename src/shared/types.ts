@@ -12,9 +12,21 @@ export type AppViewId =
   | 'weighbridge'
   | 'enterprise'
   | 'telegram'
-  | 'gov-integration';
+  | 'gov-integration'
+  | 'roi-calculator'
+  | 'business-model'
+  | 'pilot-evidence'
+  | 'hackathon-demo';
 
-export type DataSourceTag = 'HAQIQIY' | 'TAXMINIY' | 'DEMO';
+export type TerritoryId = 'toshkent' | 'jizzax';
+
+export type DataSourceTag =
+  | 'HAQIQIY'
+  | 'TAXMINIY'
+  | 'PROGNOZ'
+  | 'DEMO'
+  | 'HAYDOVCHI_KIRITGAN'
+  | 'TASDIQLANGAN';
 export type CoordinateSourceTag = 'SINTETIK_DEMO' | 'HAQIQIY_GPS';
 
 // Resolution No. 95 (06.02.2019), paragraph 16, as amended by Resolution No. 648 (16.10.2025)
@@ -228,6 +240,8 @@ export interface CollectionRequest {
   collectedAt?: string | null;
   confirmedByResidentAt?: string | null;
   channel?: 'Veb' | 'Telegram' | 'Ovozli' | 'FotoAI';
+  disputeId?: string | null;
+  measurementSource?: DataSourceTag;
   source: DataSourceTag;
 }
 
@@ -280,6 +294,7 @@ export interface RouteStop {
   qrToken?: string | null;
   qrVerifiedByDriverId?: string | null;
   syncedFromOfflineQueue?: boolean;
+  measurementSource?: DataSourceTag;
   notes?: string;
 }
 
@@ -533,8 +548,82 @@ export interface GovSyncAuditEntry {
   summary: string;
 }
 
+export type DisputeStatus = 'Ochiq' | 'DalilSoraldi' | 'TuzatuvchiReys' | 'HalQilindi';
+
+export interface ServiceDispute {
+  id: string;
+  requestId?: string | null;
+  routeId?: string | null;
+  stopId?: string | null;
+  householdId: string;
+  reason: string;
+  description: string;
+  status: DisputeStatus;
+  evidenceRequestNote?: string | null;
+  dispatcherResolutionNote?: string | null;
+  correctiveRequestId?: string | null;
+  createdAt: string;
+  updatedAt: string;
+  resolvedAt?: string | null;
+  source: DataSourceTag;
+}
+
+export interface AuditLogEntry {
+  id: string;
+  timestamp: string;
+  actorRole: RoleId | 'tizim';
+  action: string;
+  entityType:
+    | 'sorov'
+    | 'marshrut'
+    | 'texnika'
+    | 'maxsus'
+    | 'shartnoma'
+    | 'nizo'
+    | 'tarozi'
+    | 'hudud'
+    | 'tizim';
+  entityId: string;
+  summaryUz: string;
+  previousStatus?: string | null;
+  newStatus?: string | null;
+}
+
+export interface PilotInterviewRecord {
+  id: string;
+  respondentRole: string;
+  district: string;
+  date: string;
+  keyFindingUz: string;
+  verifiedBy: string;
+  createdAt: string;
+}
+
+export type GeminiOperatingMode =
+  | 'GEMINI_FAOL'
+  | 'KVOTA_CHEKLANGAN'
+  | 'DETERMINISTIK_ZAXIRA';
+
+export interface GeminiAiStatus {
+  configured: boolean;
+  activeModel: string;
+  supportedModels: Array<{ id: string; labelUz: string }>;
+  mode: GeminiOperatingMode;
+  cacheEnabled: boolean;
+  cacheEntries: number;
+  cacheHits: number;
+  dedupedRequests: number;
+  geminiSuccessCount: number;
+  fallbackCount: number;
+  rateLimit429Count: number;
+  lastSuccessAt: string | null;
+  lastErrorAt: string | null;
+  lastErrorMessageUz: string | null;
+}
+
 export interface AppState {
   sessionId: string;
+  territoryId: TerritoryId;
   createdAt: string;
   updatedAt: string;
   legalComplianceConfig: LegalComplianceConfig;
@@ -552,6 +641,9 @@ export interface AppState {
   weighbridgeTickets: WeighbridgeTicket[];
   requests: CollectionRequest[];
   complaints: Complaint[];
+  disputes: ServiceDispute[];
+  auditLogs: AuditLogEntry[];
+  pilotInterviews: PilotInterviewRecord[];
   notifications: NotificationItem[];
   routes: RoutePlan[];
   urgentQueue: UrgentObligationItem[];

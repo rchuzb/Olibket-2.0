@@ -2,15 +2,19 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { AppState } from '../src/shared/types.ts';
+import type { AppState, TerritoryId } from '../src/shared/types.ts';
 import {
   createSeedState,
+  createSeedStateForTerritory,
   DEFAULT_DISPOSAL_FACILITIES,
   DEFAULT_EMISSIONS_CONFIG,
   DEFAULT_SANITATION_COMPANIES,
   STREET_DEFAULT_COORDS,
 } from '../src/shared/seed.ts';
-import { DEFAULT_LEGAL_COMPLIANCE_CONFIG } from '../src/shared/compliance.ts';
+import {
+  DEFAULT_LEGAL_COMPLIANCE_CONFIG,
+  regenerateRecurringObligations,
+} from '../src/shared/compliance.ts';
 import { generateHouseholdQrToken } from '../src/shared/enterprise.ts';
 
 let activeSessionsDir = path.resolve(process.cwd(), '.data', 'sessions');
@@ -141,8 +145,9 @@ function hydrateLegacyState(parsed: AppState): AppState {
       typeof v.lastServiceWorkingHours === 'number' ? v.lastServiceWorkingHours : 1200,
   }));
 
-  return {
+  const hydrated: AppState = {
     ...parsed,
+    territoryId: parsed.territoryId === 'jizzax' ? 'jizzax' : 'toshkent',
     legalComplianceConfig,
     sanitationCompanies: companies,
     enterpriseStaff: Array.isArray(parsed.enterpriseStaff) ? parsed.enterpriseStaff : [],
@@ -161,6 +166,9 @@ function hydrateLegacyState(parsed: AppState): AppState {
         ? parsed.disposalFacilities
         : DEFAULT_DISPOSAL_FACILITIES.map((f) => ({ ...f })),
     weighbridgeTickets: Array.isArray(parsed.weighbridgeTickets) ? parsed.weighbridgeTickets : [],
+    disputes: Array.isArray(parsed.disputes) ? parsed.disputes : [],
+    auditLogs: Array.isArray(parsed.auditLogs) ? parsed.auditLogs : [],
+    pilotInterviews: Array.isArray(parsed.pilotInterviews) ? parsed.pilotInterviews : [],
     urgentQueue: Array.isArray(parsed.urgentQueue) ? parsed.urgentQueue : [],
     copilotHistory: Array.isArray(parsed.copilotHistory) ? parsed.copilotHistory : [],
     processedIdempotencyKeys:
@@ -169,6 +177,9 @@ function hydrateLegacyState(parsed: AppState): AppState {
         : {},
     govSyncAudit: Array.isArray(parsed.govSyncAudit) ? parsed.govSyncAudit : [],
   };
+
+  regenerateRecurringObligations(hydrated);
+  return hydrated;
 }
 
 export function loadOrCreateSession(sessionId: string): AppState {
@@ -205,7 +216,7 @@ export function saveSession(state: AppState): AppState {
   return updated;
 }
 
-export function resetSession(sessionId: string): AppState {
-  const fresh = createSeedState(sessionId);
+export function resetSession(sessionId: string, territory: TerritoryId = 'toshkent'): AppState {
+  const fresh = createSeedStateForTerritory(sessionId, territory);
   return saveSession(fresh);
 }
