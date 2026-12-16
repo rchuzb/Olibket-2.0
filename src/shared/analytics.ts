@@ -5,6 +5,8 @@ export interface AnalyticsSnapshot {
   completedTripsActual: number;
   completedTripsDemo: number;
   actualMeasuredWeightKg: number;
+  weighbridgeActualNetKg: number;
+  weighbridgeDemoNetKg: number;
   estimatedActiveWeightKg: number;
   demoBaselineWeightKg: number;
   totalHouseholds: number;
@@ -63,6 +65,13 @@ export function computeAnalytics(state: AppState): AnalyticsSnapshot {
       actualMeasuredWeightKg += sp.actualKg ?? sp.estimatedKg;
     }
   }
+
+  const weighbridgeActualNetKg = (state.weighbridgeTickets ?? [])
+    .filter((t) => t.source !== 'DEMO')
+    .reduce((sum, t) => sum + t.netWeightKg, 0);
+  const weighbridgeDemoNetKg = (state.weighbridgeTickets ?? [])
+    .filter((t) => t.source === 'DEMO')
+    .reduce((sum, t) => sum + t.netWeightKg, 0);
 
   // Fuel calculations
   const actualFuelConsumedL = Number(
@@ -147,6 +156,8 @@ export function computeAnalytics(state: AppState): AnalyticsSnapshot {
     completedTripsActual: completedActual.length,
     completedTripsDemo: completedDemo.length,
     actualMeasuredWeightKg,
+    weighbridgeActualNetKg,
+    weighbridgeDemoNetKg,
     estimatedActiveWeightKg,
     demoBaselineWeightKg,
     totalHouseholds,

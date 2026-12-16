@@ -4,18 +4,25 @@ import type {
   BusinessContract,
   CollectionRequest,
   Complaint,
+  DisposalFacility,
   Driver,
   EmissionsConfig,
+  EnterpriseStaffMember,
   Household,
   Mahalla,
   NotificationItem,
   RoutePlan,
   SanitationCompany,
+  ServicePointCategory,
   SpecialWasteOrder,
   Street,
   Tariff,
   Vehicle,
+  VehicleMaintenanceRecord,
+  WeighbridgeTicket,
 } from './types.ts';
+import { DEFAULT_LEGAL_COMPLIANCE_CONFIG } from './compliance.ts';
+import { generateHouseholdQrToken } from './enterprise.ts';
 
 const FIRST_NAMES = [
   'Otabek', 'Dilnoza', 'Sardor', 'Madina', 'Jasur', 'Nilufar', 'Azizbek', 'Sevara',
@@ -48,6 +55,10 @@ export const DEFAULT_SANITATION_COMPANIES: SanitationCompany[] = [
     licenseCode: 'TSH-SAN-014',
     slaTargetPercent: 95,
     contactPhone: '+998 71 277 40 10',
+    subscriptionPlan: 'Korporativ',
+    monthlySaasFeeUzs: 12500000,
+    commercialFeePerSpecialOrderPercent: 8,
+    active: true,
     source: 'DEMO',
   },
   {
@@ -57,6 +68,43 @@ export const DEFAULT_SANITATION_COMPANIES: SanitationCompany[] = [
     licenseCode: 'TSH-SAN-029',
     slaTargetPercent: 94,
     contactPhone: '+998 71 224 88 20',
+    subscriptionPlan: 'Standart',
+    monthlySaasFeeUzs: 6500000,
+    commercialFeePerSpecialOrderPercent: 8,
+    active: true,
+    source: 'DEMO',
+  },
+];
+
+export const DEFAULT_DISPOSAL_FACILITIES: DisposalFacility[] = [
+  {
+    id: 'fac-toshkent-markaziy',
+    name: 'Toshkent Maxsustrans markaziy poligoni',
+    district: 'Ohangaron yo‘nalishi',
+    licenseCode: 'POL-TSH-001',
+    weighbridgeModel: 'CAS RW-60T Elektron tarozi',
+    authorized: true,
+    dailyCapacityTons: 450,
+    source: 'DEMO',
+  },
+  {
+    id: 'fac-yunusobod-qayta',
+    name: 'Yunusobod qayta yuklash punkti',
+    district: 'Yunusobod tumani',
+    licenseCode: 'QYP-TSH-004',
+    weighbridgeModel: 'Mettler Toledo VTS-40T',
+    authorized: true,
+    dailyCapacityTons: 180,
+    source: 'DEMO',
+  },
+  {
+    id: 'fac-yakkasaroy-stansiya',
+    name: 'Yakkasaroy saralash va yuk tushirish stansiyasi',
+    district: 'Yakkasaroy tumani',
+    licenseCode: 'QYP-TSH-009',
+    weighbridgeModel: 'CAS RW-40T Elektron tarozi',
+    authorized: true,
+    dailyCapacityTons: 140,
     source: 'DEMO',
   },
 ];
@@ -123,6 +171,8 @@ export function createSeedState(sessionId: string, referenceTimeMs = Date.now())
       city: 'Toshkent',
       scheduleDays: 'Dushanba, Chorshanba, Juma',
       sanitationCompanyId: 'cmp-chilonzor-maxsus',
+      defaultServiceCategory: 'shahar_xonadon',
+      localScheduleIntervalDays: 2, // Locally approved 2-day schedule (stricter than 3-day legal max)
       centerLat: 41.2814,
       centerLng: 69.2138,
       coordinateSource: 'SINTETIK_DEMO',
@@ -135,6 +185,8 @@ export function createSeedState(sessionId: string, referenceTimeMs = Date.now())
       city: 'Toshkent',
       scheduleDays: 'Seshanba, Payshanba, Shanba',
       sanitationCompanyId: 'cmp-yunusobod-eko',
+      defaultServiceCategory: 'shahar_xonadon',
+      localScheduleIntervalDays: null,
       centerLat: 41.3632,
       centerLng: 69.2952,
       coordinateSource: 'SINTETIK_DEMO',
@@ -236,10 +288,24 @@ export function createSeedState(sessionId: string, referenceTimeMs = Date.now())
 
       const alreadyServedDemo = !requiresPickup && i <= 50;
       const [lat, lng] = interpolateAlongPolyline(street.coordinates, (i - 1) / 74);
+      const hhId = `hh-${street.id}-${padded}`;
+      const hhCode = `${prefix}-${padded}`;
+
+      // Assign realistic service categories matching Resolution 95 / 648
+      let serviceCategory: ServicePointCategory = 'shahar_xonadon';
+      if (i === 1 && (street.id === 'str-bunyodkor' || street.id === 'str-amir-temur')) {
+        serviceCategory = 'shahar_punkt'; // Urban collection point (daily)
+      } else if (street.id === 'str-bogishamol' && i >= 70) {
+        serviceCategory = i === 75 ? 'boshqa_punkt' : 'boshqa_xonadon';
+      }
+
+      const localScheduleIntervalDays =
+        street.id === 'str-bunyodkor' && serviceCategory === 'shahar_xonadon' ? 2 : null;
 
       households.push({
-        id: `hh-${street.id}-${padded}`,
-        code: `${prefix}-${padded}`,
+        id: hhId,
+        code: hhCode,
+        qrToken: generateHouseholdQrToken(hhCode, hhId),
         mahallaId: street.mahallaId,
         streetId: street.id,
         houseNumber: i,
@@ -247,6 +313,8 @@ export function createSeedState(sessionId: string, referenceTimeMs = Date.now())
         phone: `+998 90 ${phoneSuffix.slice(0, 3)} ${phoneSuffix.slice(3, 5)} ${phoneSuffix.slice(5)}`,
         residentCount,
         avgWasteKg,
+        serviceCategory,
+        localScheduleIntervalDays,
         nextScheduledDate: requiresPickup ? addDaysDate(referenceTimeMs, 0) : addDaysDate(referenceTimeMs, 2),
         mandatoryDeadline: addHoursIso(referenceTimeMs, deadlineHours),
         lastCollectedAt: alreadyServedDemo
@@ -255,6 +323,8 @@ export function createSeedState(sessionId: string, referenceTimeMs = Date.now())
             ? addHoursIso(referenceTimeMs, -86)
             : addHoursIso(referenceTimeMs, -64),
         lastConfirmedAt: alreadyServedDemo ? addHoursIso(referenceTimeMs, -20) : null,
+        lastQrScannedAt: null,
+        lastQrScannedByDriverId: null,
         requiresPickup,
         lat,
         lng,
@@ -309,6 +379,14 @@ export function createSeedState(sessionId: string, referenceTimeMs = Date.now())
       driverId: 'drv-alisher',
       isFull: false,
       totalUnloadedKg: 5940,
+      mileageKm: 44420,
+      workingHours: 1475,
+      lastInspectionDate: addDaysDate(referenceTimeMs, -150),
+      nextInspectionDueDate: addDaysDate(referenceTimeMs, 30),
+      nextServiceMileageKm: 45000,
+      maintenanceIntervalKm: 10000,
+      maintenanceIntervalHours: 250,
+      lastServiceWorkingHours: 1250,
       source: 'DEMO',
     },
     {
@@ -325,6 +403,14 @@ export function createSeedState(sessionId: string, referenceTimeMs = Date.now())
       driverId: 'drv-bobur',
       isFull: false,
       totalUnloadedKg: 2650,
+      mileageKm: 61200,
+      workingHours: 1890,
+      lastInspectionDate: addDaysDate(referenceTimeMs, -170),
+      nextInspectionDueDate: addDaysDate(referenceTimeMs, 10),
+      nextServiceMileageKm: 65000,
+      maintenanceIntervalKm: 10000,
+      maintenanceIntervalHours: 250,
+      lastServiceWorkingHours: 1700,
       source: 'DEMO',
     },
     {
@@ -341,6 +427,120 @@ export function createSeedState(sessionId: string, referenceTimeMs = Date.now())
       driverId: 'drv-jamshid',
       isFull: false,
       totalUnloadedKg: 4800,
+      mileageKm: 32850,
+      workingHours: 1120,
+      lastInspectionDate: addDaysDate(referenceTimeMs, -90),
+      nextInspectionDueDate: addDaysDate(referenceTimeMs, 90),
+      nextServiceMileageKm: 40000,
+      maintenanceIntervalKm: 10000,
+      maintenanceIntervalHours: 300,
+      lastServiceWorkingHours: 900,
+      source: 'DEMO',
+    },
+  ];
+
+  const maintenanceRecords: VehicleMaintenanceRecord[] = [
+    {
+      id: 'mnt-demo-01',
+      vehicleId: 'veh-pilot-3200',
+      date: addDaysDate(referenceTimeMs, -42),
+      type: 'RejaliTO',
+      description: 'Moylarni almashtirish, havo va yonilg‘i filtrlari, gidravlik shlang tekshiruvi (DEMO)',
+      costUzs: 1850000,
+      mileageAtServiceKm: 35000,
+      workingHoursAtService: 1250,
+      performedBy: 'Toshkent Isuzu Servis',
+      completed: true,
+      source: 'DEMO',
+    },
+    {
+      id: 'mnt-demo-02',
+      vehicleId: 'veh-backup-3200',
+      date: addDaysDate(referenceTimeMs, -28),
+      type: 'ShinaGidravlika',
+      description: 'Orqa o‘q shinalarini balanslash va press silindri muhrini almashtirish (DEMO)',
+      costUzs: 2420000,
+      mileageAtServiceKm: 55000,
+      workingHoursAtService: 1700,
+      performedBy: 'MAN Markaziy Ustaxona',
+      completed: true,
+      source: 'DEMO',
+    },
+  ];
+
+  const disposalFacilities: DisposalFacility[] = DEFAULT_DISPOSAL_FACILITIES.map((f) => ({ ...f }));
+
+  const weighbridgeTickets: WeighbridgeTicket[] = [
+    {
+      id: 'wbt-demo-01',
+      receiptNumber: 'WB-2026-0001',
+      facilityId: 'fac-toshkent-markaziy',
+      facilityName: 'Toshkent Maxsustrans markaziy poligoni',
+      vehicleId: 'veh-pilot-3200',
+      vehiclePlate: '01 A 320 OK',
+      routeId: 'rt-demo-hist-01',
+      routeCode: 'OK-2026-001',
+      driverId: 'drv-alisher',
+      grossWeightKg: 8130,
+      tareWeightKg: 5200,
+      netWeightKg: 2930,
+      operatorName: 'S. Murodov (Poligon operatori)',
+      timestamp: addHoursIso(referenceTimeMs, -26.5),
+      notes: 'Tarixiy DEMO tarozi kvitansiyasi',
+      source: 'DEMO',
+    },
+    {
+      id: 'wbt-demo-02',
+      receiptNumber: 'WB-2026-0002',
+      facilityId: 'fac-yunusobod-qayta',
+      facilityName: 'Yunusobod qayta yuklash punkti',
+      vehicleId: 'veh-backup-3200',
+      vehiclePlate: '01 B 450 OK',
+      routeId: 'rt-demo-hist-02',
+      routeCode: 'OK-2026-002',
+      driverId: 'drv-bobur',
+      grossWeightKg: 8250,
+      tareWeightKg: 5600,
+      netWeightKg: 2650,
+      operatorName: 'D. Islomov (Yuk tushirish operatori)',
+      timestamp: addHoursIso(referenceTimeMs, -22.5),
+      notes: 'Tarixiy DEMO tarozi kvitansiyasi',
+      source: 'DEMO',
+    },
+  ];
+
+  const enterpriseStaff: EnterpriseStaffMember[] = [
+    {
+      id: 'stf-demo-01',
+      companyId: 'cmp-chilonzor-maxsus',
+      fullName: 'Shavkat Yo‘ldoshev',
+      contact: 'sh.yoldoshev@chilonzor-maxsus.uz',
+      role: 'TashkilotAdmini',
+      status: 'Faol',
+      inviteCode: 'OK-INV-CH01',
+      invitedAt: addHoursIso(referenceTimeMs, -720),
+      source: 'DEMO',
+    },
+    {
+      id: 'stf-demo-02',
+      companyId: 'cmp-chilonzor-maxsus',
+      fullName: 'Nargiza Karimova',
+      contact: 'n.karimova@chilonzor-maxsus.uz',
+      role: 'Dispetcher',
+      status: 'Faol',
+      inviteCode: 'OK-INV-CH02',
+      invitedAt: addHoursIso(referenceTimeMs, -480),
+      source: 'DEMO',
+    },
+    {
+      id: 'stf-demo-03',
+      companyId: 'cmp-yunusobod-eko',
+      fullName: 'Rustam Alimov',
+      contact: 'r.alimov@yunusobod-eko.uz',
+      role: 'TashkilotAdmini',
+      status: 'Faol',
+      inviteCode: 'OK-INV-YN01',
+      invitedAt: addHoursIso(referenceTimeMs, -600),
       source: 'DEMO',
     },
   ];
@@ -695,13 +895,22 @@ export function createSeedState(sessionId: string, referenceTimeMs = Date.now())
     sessionId,
     createdAt: nowIso,
     updatedAt: nowIso,
+    legalComplianceConfig: {
+      ...DEFAULT_LEGAL_COMPLIANCE_CONFIG,
+      maxDaysByCategory: { ...DEFAULT_LEGAL_COMPLIANCE_CONFIG.maxDaysByCategory },
+    },
     sanitationCompanies,
+    enterpriseStaff,
     emissionsConfig: { ...DEFAULT_EMISSIONS_CONFIG },
     mahallas,
     streets,
     households,
     vehicles,
+    maintenanceRecords,
     drivers,
+    driverTelemetry: {},
+    disposalFacilities,
+    weighbridgeTickets,
     requests,
     complaints,
     notifications,
@@ -713,5 +922,7 @@ export function createSeedState(sessionId: string, referenceTimeMs = Date.now())
     tariffs,
     lastAiSummary: null,
     copilotHistory: [],
+    processedIdempotencyKeys: {},
+    govSyncAudit: [],
   };
 }

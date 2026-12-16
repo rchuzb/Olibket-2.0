@@ -4,6 +4,8 @@ import type {
   RouteStop,
   Vehicle,
 } from './types.ts';
+import { computeHouseholdEffectiveDeadlineIso } from './compliance.ts';
+import { isVehicleEligibleForRouting } from './maintenance.ts';
 
 export interface PendingObligation {
   id: string;
@@ -162,36 +164,50 @@ export function buildPendingObligations(
     });
   }
 
-  // 3. Scheduled mandatory household obligations
-  if (includeScheduled) {
-    for (const hh of state.households) {
-      if (!hh.requiresPickup) continue;
-      if (addedHouseholds.has(hh.id)) continue;
-      if (activeTargetKeys.has(`xonadon:${hh.id}`)) continue;
+  // 3. Scheduled & Legal-Deadline Mandatory household obligations
+  // Per VMQ 95/648: mandatory legal deadlines OVERRIDE demand thresholds (even if requiresPickup is false)
+  for (const hh of state.households) {
+    if (addedHouseholds.has(hh.id)) continue;
+    if (activeTargetKeys.has(`xonadon:${hh.id}`)) continue;
 
-      const street = streetMap.get(hh.streetId);
-      const mahalla = mahallaMap.get(hh.mahallaId);
-      if (!street || !mahalla) continue;
+    const street = streetMap.get(hh.streetId);
+    const mahalla = mahallaMap.get(hh.mahallaId);
+    if (!street || !mahalla) continue;
 
-      const deadlineMs = Date.parse(hh.mandatoryDeadline);
-      const hoursLeft = (deadlineMs - nowMs) / 3600000;
+    const effectiveDeadlineIso = computeHouseholdEffectiveDeadlineIso(
+      hh,
+      state.legalComplianceConfig
+    );
+    const deadlineMs = Date.parse(effectiveDeadlineIso);
+    const hoursLeft = (deadlineMs - nowMs) / 3600000;
+    const legalDeadlineOverridesDemand = hoursLeft <= 24;
 
-      obligations.push({
-        id: `obl-hh-${hh.id}`,
-        kind: 'xonadon',
-        targetId: hh.id,
-        label: `${street.name}, ${hh.houseNumber}-uy (${hh.ownerName})`,
-        address: `${mahalla.name}, ${street.name}, ${hh.houseNumber}-uy`,
-        mahallaId: mahalla.id,
-        streetId: street.id,
-        streetName: street.name,
-        estimatedKg: hh.avgWasteKg,
-        mandatoryDeadline: hh.mandatoryDeadline,
-        preservedFromRouteId: null,
-        priorityScore: 200 + Math.max(0, 48 - hoursLeft) * 8,
-        reasonTag: 'Majburiy jadval muddati',
-      });
+    if (!legalDeadlineOverridesDemand && (!includeScheduled || !hh.requiresPickup)) {
+      continue;
     }
+
+    const isOverdue = hoursLeft < 0;
+    obligations.push({
+      id: `obl-hh-${hh.id}`,
+      kind: 'xonadon',
+      targetId: hh.id,
+      label: `${street.name}, ${hh.houseNumber}-uy (${hh.ownerName})`,
+      address: `${mahalla.name}, ${street.name}, ${hh.houseNumber}-uy`,
+      mahallaId: mahalla.id,
+      streetId: street.id,
+      streetName: street.name,
+      estimatedKg: hh.avgWasteKg,
+      mandatoryDeadline: effectiveDeadlineIso,
+      preservedFromRouteId: null,
+      priorityScore:
+        (isOverdue ? 850 : legalDeadlineOverridesDemand ? 400 : 200) +
+        Math.max(0, 48 - hoursLeft) * 8,
+      reasonTag: isOverdue
+        ? 'Qonuniy muddat o‘tgan (VMQ 95/648)'
+        : !hh.requiresPickup
+          ? 'Qonuniy muddat talab chegarasidan ustun (VMQ 95/648)'
+          : 'Majburiy jadval muddati',
+    });
   }
 
   return obligations.sort((a, b) => {
@@ -232,9 +248,9 @@ export function generateCapacityAwareRoutes(
     };
   }
 
-  // Pick eligible household/municipal vehicles (Faol first, then Zaxira)
+  // Pick eligible household/municipal vehicles (Faol first, then Zaxira; excludes Tamirda & Buzilgan)
   const eligibleVehicles = state.vehicles
-    .filter((v) => v.type === 'Maishiy' && (v.status === 'Faol' || v.status === 'Zaxira'))
+    .filter((v) => v.type === 'Maishiy' && isVehicleEligibleForRouting(v))
     .sort((a, b) => {
       if (options.preferredVehicleId) {
         if (a.id === options.preferredVehicleId) return -1;

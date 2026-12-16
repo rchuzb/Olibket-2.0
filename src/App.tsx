@@ -13,6 +13,12 @@ import { ForecastPage } from './components/ForecastPage';
 import { MahallaHeatmapPage } from './components/MahallaHeatmapPage';
 import { EnvironmentalDashboard } from './components/EnvironmentalDashboard';
 import { RegionalMonitoringPage } from './components/RegionalMonitoringPage';
+import { ControlTowerPage } from './components/ControlTowerPage';
+import { FleetMaintenancePage } from './components/FleetMaintenancePage';
+import { WeighbridgePage } from './components/WeighbridgePage';
+import { EnterprisePage } from './components/EnterprisePage';
+import { TelegramMiniAppPage } from './components/TelegramMiniAppPage';
+import { GovIntegrationPage } from './components/GovIntegrationPage';
 
 const VALID_VIEWS: AppViewId[] = [
   'aholi',
@@ -25,11 +31,18 @@ const VALID_VIEWS: AppViewId[] = [
   'heatmap',
   'environment',
   'regional',
+  'control-tower',
+  'maintenance',
+  'weighbridge',
+  'enterprise',
+  'telegram',
+  'gov-integration',
 ];
 
 function readInitialView(): AppViewId | null {
   if (typeof window === 'undefined') return null;
   const params = new URLSearchParams(window.location.search);
+  if (params.get('mode') === 'telegram') return 'telegram';
   const viewParam = (params.get('view') || params.get('role')) as AppViewId | null;
   if (viewParam && VALID_VIEWS.includes(viewParam)) return viewParam;
   if (params.get('autostart') === '1') return 'dispetcher';
@@ -71,6 +84,7 @@ export default function App() {
     const url = new URL(window.location.href);
     url.searchParams.set('role', view);
     url.searchParams.delete('view');
+    url.searchParams.delete('mode');
     window.history.replaceState({}, '', url.toString());
     window.scrollTo({ top: 0, behavior: 'instant' });
   }, []);
@@ -81,6 +95,7 @@ export default function App() {
     const url = new URL(window.location.href);
     url.searchParams.delete('role');
     url.searchParams.delete('view');
+    url.searchParams.delete('mode');
     window.history.replaceState({}, '', url.toString());
     window.scrollTo({ top: 0, behavior: 'instant' });
   }, []);
@@ -204,6 +219,14 @@ export default function App() {
           onError={handleError}
         />
       )}
+      {activeView === 'control-tower' && (
+        <ControlTowerPage
+          state={envelope.state}
+          onSync={handleSync}
+          onError={handleError}
+          onOpenView={handleSelectView}
+        />
+      )}
       {activeView === 'simulator' && <SimulatorPage state={envelope.state} />}
       {activeView === 'forecast' && (
         <ForecastPage
@@ -222,6 +245,41 @@ export default function App() {
       )}
       {activeView === 'regional' && (
         <RegionalMonitoringPage state={envelope.state} onError={handleError} />
+      )}
+      {activeView === 'maintenance' && (
+        <FleetMaintenancePage
+          state={envelope.state}
+          onSync={handleSync}
+          onError={handleError}
+        />
+      )}
+      {activeView === 'weighbridge' && (
+        <WeighbridgePage
+          state={envelope.state}
+          onSync={handleSync}
+          onError={handleError}
+        />
+      )}
+      {activeView === 'enterprise' && (
+        <EnterprisePage
+          state={envelope.state}
+          onSync={handleSync}
+          onError={handleError}
+        />
+      )}
+      {activeView === 'telegram' && (
+        <TelegramMiniAppPage
+          state={envelope.state}
+          onSync={handleSync}
+          onError={handleError}
+        />
+      )}
+      {activeView === 'gov-integration' && (
+        <GovIntegrationPage
+          state={envelope.state}
+          onSync={handleSync}
+          onError={handleError}
+        />
       )}
     </WorkspaceShell>
   );

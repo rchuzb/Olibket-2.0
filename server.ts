@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import express, { type Request, type Response, type NextFunction } from 'express';
+import fs from 'node:fs';
 import path from 'node:path';
 import {
   generateSessionId,
@@ -10,8 +11,15 @@ import {
 } from './server/store.ts';
 import {
   analyzeDispatchPlanWithGemini,
+  classifyWasteImageWithGemini,
+  parseUzbekVoiceRequestWithGemini,
   runVirtualDispatcherCopilot,
 } from './server/gemini.ts';
+import {
+  getTelegramIntegrationStatus,
+  validateTelegramInitData,
+} from './server/telegram.ts';
+import { buildGovExportData, getGovIntegrationStatus } from './server/govAdapter.ts';
 import {
   buildBreakdownRecoveryProposals,
   buildPendingObligations,
@@ -21,12 +29,17 @@ import {
 } from './src/shared/planner.ts';
 import { computeAnalytics } from './src/shared/analytics.ts';
 import { computeRegionalOverview } from './src/shared/regional.ts';
+import { computeNextDeadlineAfterActualCollection } from './src/shared/compliance.ts';
+import { generateHouseholdQrToken, haversineMeters } from './src/shared/enterprise.ts';
 import type {
   AppState,
   BusinessLegalType,
   ContractFrequency,
   ContractStatus,
+  EnterpriseStaffRole,
+  MaintenanceRecordType,
   RoutePlan,
+  ServicePointCategory,
   SpecialWasteType,
   VehicleStatus,
 } from './src/shared/types.ts';
@@ -105,7 +118,7 @@ function requireCsrfHeader(req: Request, res: Response, next: NextFunction) {
 async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
-  app.use(express.json({ limit: '1mb' }));
+  app.use(express.json({ limit: '6mb' }));
 
   app.use('/api', requireCsrfHeader);
 
@@ -595,6 +608,12 @@ async function startServer() {
       if (hh) {
         hh.lastCollectedAt = nowIso;
         hh.requiresPickup = false;
+        // Advance legal deadline ONLY on verified actual collection (VMQ 95/648)
+        hh.mandatoryDeadline = computeNextDeadlineAfterActualCollection(
+          hh,
+          Date.now(),
+          state.legalComplianceConfig
+        );
       }
       if (stop.requestId) {
         const reqItem = state.requests.find((r) => r.id === stop.requestId);
@@ -687,7 +706,10 @@ async function startServer() {
 
     if (stop.kind === 'xonadon') {
       const hh = state.households.find((h) => h.id === stop.targetId);
-      if (hh) hh.requiresPickup = false;
+      // Legal invariant (VMQ 95/648): NEVER reset mandatoryDeadline or lastCollectedAt for an unvisited / uncollected household
+      if (hh) {
+        hh.requiresPickup = false;
+      }
       if (stop.requestId) {
         const reqItem = state.requests.find((r) => r.id === stop.requestId);
         if (reqItem) reqItem.status = 'BekorQilingan';
@@ -696,7 +718,7 @@ async function startServer() {
         targetRole: 'aholi',
         householdId: stop.targetId,
         title: 'Manzilda chiqindi topilmadi',
-        message: `Haydovchi ${route.code} reysi bo‘yicha kelganida chiqindi chiqarilmaganligi qayd etildi.`,
+        message: `Haydovchi ${route.code} reysi bo‘yicha kelganida chiqindi chiqarilmaganligi qayd etildi. Qonuniy xizmat muddati o‘zgartirilmadi.`,
         relatedId: route.id,
       });
     }
@@ -1031,6 +1053,12 @@ async function startServer() {
 
     const driver = state.drivers.find((d) => d.id === route.driverId);
     if (driver) driver.availability = 'Bosh';
+    if (vehicle) {
+      vehicle.mileageKm = Math.round((vehicle.mileageKm ?? 0) + route.estimatedDistanceKm);
+      vehicle.workingHours = Number(
+        ((vehicle.workingHours ?? 0) + Math.max(0.5, route.estimatedDistanceKm / 22)).toFixed(1)
+      );
+    }
 
     pushNotification(state, {
       targetRole: 'admin',
@@ -1568,9 +1596,12 @@ async function startServer() {
     }
     const num = Number(houseNumber) || state.households.filter((h) => h.streetId === street.id).length + 1;
     const baseCoord = street.coordinates[0] ?? [41.3111, 69.2797];
+    const hhId = `hh-${Date.now()}`;
+    const hhCode = `HH-${String(num).padStart(3, '0')}`;
     state.households.unshift({
-      id: `hh-${Date.now()}`,
-      code: `HH-${String(num).padStart(3, '0')}`,
+      id: hhId,
+      code: hhCode,
+      qrToken: generateHouseholdQrToken(hhCode, hhId),
       mahallaId: street.mahallaId,
       streetId: street.id,
       houseNumber: num,
@@ -1578,10 +1609,14 @@ async function startServer() {
       phone: typeof phone === 'string' && phone.trim() ? phone.trim().slice(0, 25) : '+998 90 100 00 00',
       residentCount: Number(residentCount) >= 1 && Number(residentCount) <= 20 ? Math.round(Number(residentCount)) : 4,
       avgWasteKg: Number(avgWasteKg) >= 10 ? Math.round(Number(avgWasteKg)) : 45,
+      serviceCategory: 'shahar_xonadon',
+      localScheduleIntervalDays: null,
       nextScheduledDate: new Date().toISOString().slice(0, 10),
       mandatoryDeadline: new Date(Date.now() + 24 * 3600 * 1000).toISOString(),
       lastCollectedAt: null,
       lastConfirmedAt: null,
+      lastQrScannedAt: null,
+      lastQrScannedByDriverId: null,
       requiresPickup: true,
       lat: baseCoord[0],
       lng: baseCoord[1],
@@ -1605,6 +1640,8 @@ async function startServer() {
     const validMahallaIds = Array.isArray(assignedMahallaIds)
       ? assignedMahallaIds.filter((id) => state.mahallas.some((m) => m.id === id))
       : [];
+    const todayIso = new Date().toISOString().slice(0, 10);
+    const nextInspIso = new Date(Date.now() + 180 * 24 * 3600 * 1000).toISOString().slice(0, 10);
     state.vehicles.push({
       id: `veh-${Date.now()}`,
       plateNumber: plateNumber.trim().toUpperCase().slice(0, 20),
@@ -1619,6 +1656,14 @@ async function startServer() {
       driverId: null,
       isFull: false,
       totalUnloadedKg: 0,
+      mileageKm: 0,
+      workingHours: 0,
+      lastInspectionDate: todayIso,
+      nextInspectionDueDate: nextInspIso,
+      nextServiceMileageKm: 10000,
+      maintenanceIntervalKm: 10000,
+      maintenanceIntervalHours: 250,
+      lastServiceWorkingHours: 0,
       source: 'HAQIQIY',
     });
     res.status(201).json(buildPayload(saveSession(state)));
@@ -1686,14 +1731,1013 @@ async function startServer() {
     res.json(buildPayload(saveSession(state)));
   });
 
+  // ============================================================================
+  // OLIBKET 3.0 ENTERPRISE & REAL-WORLD DEPLOYMENT ENDPOINTS
+  // ============================================================================
+
+  // 9. Legal Compliance Engine (VMQ 95 / 648)
+  app.patch('/api/compliance/config', (req, res) => {
+    const sid = getOrIssueSessionId(req, res);
+    const state = loadOrCreateSession(sid);
+    const { maxDaysByCategory, alertBeforeHours } = req.body ?? {};
+    const validCats: ServicePointCategory[] = [
+      'shahar_xonadon',
+      'boshqa_xonadon',
+      'shahar_punkt',
+      'boshqa_punkt',
+    ];
+    if (maxDaysByCategory && typeof maxDaysByCategory === 'object') {
+      for (const cat of validCats) {
+        if (maxDaysByCategory[cat] !== undefined) {
+          const val = Number(maxDaysByCategory[cat]);
+          if (!Number.isFinite(val) || val < 1 || val > 14) {
+            return res.status(400).json({ error: `${cat} uchun muddat 1 dan 14 kungacha bo‘lishi kerak.` });
+          }
+          state.legalComplianceConfig.maxDaysByCategory[cat] = Math.round(val);
+        }
+      }
+    }
+    if (alertBeforeHours !== undefined) {
+      const h = Number(alertBeforeHours);
+      if (!Number.isFinite(h) || h < 1 || h > 72) {
+        return res.status(400).json({ error: 'Ogohlantirish vaqti 1 dan 72 soatgacha bo‘lishi kerak.' });
+      }
+      state.legalComplianceConfig.alertBeforeHours = Math.round(h);
+    }
+    res.json(buildPayload(saveSession(state)));
+  });
+
+  app.patch('/api/compliance/households/:id', (req, res) => {
+    const sid = getOrIssueSessionId(req, res);
+    const state = loadOrCreateSession(sid);
+    const hh = state.households.find((h) => h.id === req.params.id);
+    if (!hh) return res.status(404).json({ error: 'Xonadon topilmadi.' });
+
+    const { serviceCategory, localScheduleIntervalDays } = req.body ?? {};
+    const validCats: ServicePointCategory[] = [
+      'shahar_xonadon',
+      'boshqa_xonadon',
+      'shahar_punkt',
+      'boshqa_punkt',
+    ];
+    if (serviceCategory && validCats.includes(serviceCategory)) {
+      hh.serviceCategory = serviceCategory;
+    }
+    if (localScheduleIntervalDays !== undefined) {
+      if (localScheduleIntervalDays === null || localScheduleIntervalDays === '') {
+        hh.localScheduleIntervalDays = null;
+      } else {
+        const d = Number(localScheduleIntervalDays);
+        if (!Number.isFinite(d) || d < 1 || d > 7) {
+          return res.status(400).json({ error: 'Mahalliy jadval davriyligi 1 dan 7 kungacha bo‘lishi kerak.' });
+        }
+        hh.localScheduleIntervalDays = Math.round(d);
+      }
+    }
+    res.json(buildPayload(saveSession(state)));
+  });
+
+  // 10. Real Permission-Based Driver GPS & Arrival Notifications
+  app.post('/api/driver/gps', async (req, res) => {
+    const sid = getOrIssueSessionId(req, res);
+    const state = loadOrCreateSession(sid);
+    const { driverId, vehicleId, routeId, lat, lng, accuracyMeters, speedKmh, shiftActive } =
+      req.body ?? {};
+
+    const driver = state.drivers.find((d) => d.id === driverId);
+    if (!driver) return res.status(404).json({ error: 'Haydovchi topilmadi.' });
+
+    const latNum = Number(lat);
+    const lngNum = Number(lng);
+    const accNum = Number(accuracyMeters);
+    if (
+      !Number.isFinite(latNum) ||
+      !Number.isFinite(lngNum) ||
+      latNum < -90 ||
+      latNum > 90 ||
+      lngNum < -180 ||
+      lngNum > 180
+    ) {
+      return res.status(400).json({ error: 'GPS koordinatalari noto‘g‘ri.' });
+    }
+    if (!Number.isFinite(accNum) || accNum < 0 || accNum > 50000) {
+      return res.status(400).json({ error: 'GPS aniqlik qiymati (metr) noto‘g‘ri.' });
+    }
+
+    const activeRoute = routeId
+      ? state.routes.find((r) => r.id === routeId)
+      : state.routes.find((r) => r.driverId === driver.id && r.status === 'Jarayonda');
+
+    // Compute ETA via real road-routing provider ONLY when ROUTING_PROVIDER_URL is configured and HTTPS
+    let etaMinutes: number | null = null;
+    let etaSource: 'YO_L_MARSHRUTI' | 'TOGRI_CHIZIQ_TAXMIN' | 'MAVJUD_EMAS' = 'MAVJUD_EMAS';
+
+    const nextStop = activeRoute?.stops.find((s) => s.status === 'Kutilmoqda');
+    const nextHh = nextStop
+      ? state.households.find((h) => h.id === nextStop.targetId)
+      : undefined;
+
+    if (nextHh && accNum <= 500) {
+      const routingUrl = process.env.ROUTING_PROVIDER_URL?.trim() ?? '';
+      let usedRoadProvider = false;
+      if (routingUrl.startsWith('https://')) {
+        try {
+          const parsedUrl = new URL(routingUrl);
+          const host = parsedUrl.hostname.toLowerCase();
+          const isPrivate =
+            host === 'localhost' ||
+            host === '127.0.0.1' ||
+            host.startsWith('10.') ||
+            host.startsWith('192.168.') ||
+            host.startsWith('169.254.');
+          if (!isPrivate) {
+            const cleanBase = routingUrl.replace(/\/+$/, '');
+            const url = `${cleanBase}/route/v1/driving/${lngNum},${latNum};${nextHh.lng},${nextHh.lat}?overview=false`;
+            const controller = new AbortController();
+            const timer = setTimeout(() => controller.abort(), 4000);
+            try {
+              const r = await fetch(url, { signal: controller.signal });
+              if (r.ok) {
+                const json = (await r.json()) as { routes?: Array<{ duration?: number }> };
+                const durSec = json.routes?.[0]?.duration;
+                if (typeof durSec === 'number' && Number.isFinite(durSec)) {
+                  etaMinutes = Math.max(1, Math.round(durSec / 60));
+                  etaSource = 'YO_L_MARSHRUTI';
+                  usedRoadProvider = true;
+                }
+              }
+            } finally {
+              clearTimeout(timer);
+            }
+          }
+        } catch {
+          // Fall back cleanly without throwing
+        }
+      }
+
+      if (!usedRoadProvider) {
+        const distM = haversineMeters(latNum, lngNum, nextHh.lat, nextHh.lng);
+        if (distM <= 25000) {
+          etaMinutes = Math.max(1, Math.round((distM / 1000 / 25) * 60));
+          etaSource = 'TOGRI_CHIZIQ_TAXMIN';
+        }
+      }
+    }
+
+    const nowIso = new Date().toISOString();
+    state.driverTelemetry[driver.id] = {
+      driverId: driver.id,
+      vehicleId: vehicleId || driver.assignedVehicleId || null,
+      routeId: activeRoute?.id ?? null,
+      lat: Number(latNum.toFixed(6)),
+      lng: Number(lngNum.toFixed(6)),
+      accuracyMeters: Math.round(accNum),
+      speedKmh:
+        speedKmh !== undefined && Number.isFinite(Number(speedKmh))
+          ? Number(Number(speedKmh).toFixed(1))
+          : null,
+      timestamp: nowIso,
+      shiftActive: shiftActive !== false,
+      etaMinutes,
+      etaSource,
+      source: 'HAQIQIY_GPS',
+    };
+
+    // Trigger resident arrival notification when vehicle with reliable GPS approaches within 800m
+    let arrivalNotificationsSent = 0;
+    if (activeRoute && accNum <= 300) {
+      const pendingStops = activeRoute.stops.filter((s) => s.status === 'Kutilmoqda' && s.kind === 'xonadon');
+      for (const st of pendingStops.slice(0, 8)) {
+        const hh = state.households.find((h) => h.id === st.targetId);
+        if (!hh) continue;
+        const distM = haversineMeters(latNum, lngNum, hh.lat, hh.lng);
+        if (distM <= 800) {
+          const alreadyNotifiedRecently = state.notifications.some(
+            (n) =>
+              n.householdId === hh.id &&
+              n.title === 'Chiqindi mashinasi yaqinlashmoqda' &&
+              Date.now() - Date.parse(n.createdAt) < 30 * 60 * 1000
+          );
+          if (!alreadyNotifiedRecently) {
+            pushNotification(state, {
+              targetRole: 'aholi',
+              householdId: hh.id,
+              title: 'Chiqindi mashinasi yaqinlashmoqda',
+              message: `${activeRoute.code} reysi mashinasi xonadoningizga yaqinlashdi (~${distM} m${etaMinutes ? `, taxminiy yetib kelish: ${etaMinutes} daqiqa` : ''}). Iltimos, chiqindini tayyorlab qo‘ying.`,
+              relatedId: activeRoute.id,
+            });
+            arrivalNotificationsSent += 1;
+          }
+        }
+      }
+    }
+
+    const saved = saveSession(state);
+    res.json({
+      telemetry: saved.driverTelemetry[driver.id],
+      arrivalNotificationsSent,
+      routingProviderConfigured: Boolean(process.env.ROUTING_PROVIDER_URL?.trim().startsWith('https://')),
+      ...buildPayload(saved),
+    });
+  });
+
+  app.post('/api/driver/gps/stop', (req, res) => {
+    const sid = getOrIssueSessionId(req, res);
+    const state = loadOrCreateSession(sid);
+    const driverId = String(req.body?.driverId ?? '');
+    if (driverId && state.driverTelemetry[driverId]) {
+      state.driverTelemetry[driverId].shiftActive = false;
+    }
+    res.json(buildPayload(saveSession(state)));
+  });
+
+  // 11. AI Waste Image Classification (Gemini Multimodal)
+  app.post('/api/ai/classify-waste', async (req, res) => {
+    const { imageBase64, mimeType } = req.body ?? {};
+    const allowedMimes = ['image/jpeg', 'image/png', 'image/webp'];
+    if (typeof mimeType !== 'string' || !allowedMimes.includes(mimeType)) {
+      return res.status(400).json({ error: 'Faqat JPEG, PNG yoki WebP formatdagi fotosuratlar qabul qilinadi.' });
+    }
+    if (typeof imageBase64 !== 'string' || imageBase64.length < 100 || imageBase64.length > 5_500_000) {
+      return res.status(400).json({ error: 'Fotosurat hajmi noto‘g‘ri (maksimal 4 MB).' });
+    }
+    const cleanBase64 = imageBase64.replace(/^data:image\/[a-zA-Z0-9.+-]+;base64,/, '');
+    const classified = await classifyWasteImageWithGemini(cleanBase64, mimeType);
+    if (!classified.ok) {
+      return res.status(502).json({ error: classified.errorMessage });
+    }
+    res.json({ classification: classified.result });
+  });
+
+  // 12. Uzbek Voice Assistant (Audio Transcription + Structured Reviewable Draft)
+  app.post('/api/ai/voice-parse', async (req, res) => {
+    const { transcriptText, audioBase64, audioMimeType } = req.body ?? {};
+    if (audioBase64 !== undefined) {
+      const allowedAudio = ['audio/webm', 'audio/mp3', 'audio/mpeg', 'audio/wav', 'audio/ogg', 'audio/mp4'];
+      if (typeof audioMimeType !== 'string' || !allowedAudio.includes(audioMimeType)) {
+        return res.status(400).json({ error: 'Audio formati qo‘llab-quvvatlanmaydi (webm, mp3, wav, ogg).' });
+      }
+      if (typeof audioBase64 !== 'string' || audioBase64.length > 5_500_000) {
+        return res.status(400).json({ error: 'Audio fayl hajmi juda katta (maksimal 4 MB).' });
+      }
+    }
+    const cleanAudio =
+      typeof audioBase64 === 'string'
+        ? audioBase64.replace(/^data:audio\/[a-zA-Z0-9.+-]+;base64,/, '')
+        : undefined;
+    const result = await parseUzbekVoiceRequestWithGemini({
+      transcriptText: typeof transcriptText === 'string' ? transcriptText : undefined,
+      audioBase64: cleanAudio,
+      audioMimeType: typeof audioMimeType === 'string' ? audioMimeType : undefined,
+    });
+    if (!result.ok) {
+      return res.status(400).json({ error: result.errorMessage });
+    }
+    res.json({ draft: result.draft });
+  });
+
+  // 13. Household QR Scan Verification (supplements, never replaces resident confirmation)
+  app.post('/api/driver/routes/:id/stops/:stopId/qr-scan', (req, res) => {
+    const sid = getOrIssueSessionId(req, res);
+    const state = loadOrCreateSession(sid);
+    const route = state.routes.find((r) => r.id === req.params.id);
+    if (!route) return res.status(404).json({ error: 'Reys topilmadi.' });
+    if (route.status !== 'Jarayonda') {
+      return res.status(400).json({ error: 'QR skanerlash uchun avval reysni boshlang.' });
+    }
+    const stop = route.stops.find((s) => s.id === req.params.stopId);
+    if (!stop) return res.status(404).json({ error: 'Nuqta topilmadi.' });
+    if (stop.kind !== 'xonadon') {
+      return res.status(400).json({ error: 'Xonadon QR identifikatsiyasi faqat xonadon nuqtalari uchun ishlaydi.' });
+    }
+
+    const hh = state.households.find((h) => h.id === stop.targetId);
+    if (!hh) return res.status(404).json({ error: 'Xonadon topilmadi.' });
+
+    const scannedToken = String(req.body?.qrToken ?? '').trim().toUpperCase();
+    if (!scannedToken) {
+      return res.status(400).json({ error: 'QR kod qiymatini kiriting yoki skanerlang.' });
+    }
+    if (scannedToken !== hh.qrToken.toUpperCase()) {
+      return res.status(400).json({
+        error: `QR kod mos kelmadi! Kutilgan xonadon kodi: ${hh.code}. Boshqa xonadon kodini skanerladingiz.`,
+      });
+    }
+
+    const nowIso = new Date().toISOString();
+    stop.qrScannedAt = nowIso;
+    stop.qrToken = hh.qrToken;
+    stop.qrVerifiedByDriverId = route.driverId ?? 'drv-unknown';
+    hh.lastQrScannedAt = nowIso;
+    hh.lastQrScannedByDriverId = route.driverId ?? 'drv-unknown';
+
+    pushNotification(state, {
+      targetRole: 'aholi',
+      householdId: hh.id,
+      title: 'Xonadon QR kodi tasdiqlandi',
+      message: `${route.code} reysi haydovchisi xonadoningiz QR identifikatorini (${hh.qrToken}) skanerladi. Chiqindi olinganidan so‘ng xizmatni tasdiqlashingiz mumkin.`,
+      relatedId: route.id,
+    });
+
+    res.json(buildPayload(saveSession(state)));
+  });
+
+  // 14. Offline Driver Mode Synchronization (Idempotency Keys + Conflict Handling)
+  app.post('/api/driver/offline-sync', (req, res) => {
+    const sid = getOrIssueSessionId(req, res);
+    const state = loadOrCreateSession(sid);
+    const actions = req.body?.actions;
+    if (!Array.isArray(actions) || actions.length === 0 || actions.length > 50) {
+      return res.status(400).json({ error: 'Sinxronlash uchun 1 dan 50 tagacha oflayn amal yuborilishi kerak.' });
+    }
+
+    const results: Array<{
+      idempotencyKey: string;
+      status: 'applied' | 'duplicate' | 'conflict';
+      messageUz: string;
+    }> = [];
+
+    for (const item of actions) {
+      const key = typeof item?.idempotencyKey === 'string' ? item.idempotencyKey.trim() : '';
+      const action = typeof item?.action === 'string' ? item.action : '';
+      if (!key || key.length < 8 || key.length > 100) {
+        results.push({
+          idempotencyKey: key || 'invalid',
+          status: 'conflict',
+          messageUz: 'Idempotency kaliti yaroqsiz.',
+        });
+        continue;
+      }
+
+      if (state.processedIdempotencyKeys[key]) {
+        results.push({
+          idempotencyKey: key,
+          status: 'duplicate',
+          messageUz: 'Ushbu oflayn amal avval serverda qayd etilgan (takroriy yozuv oldi olindi).',
+        });
+        continue;
+      }
+
+      const nowIso = new Date().toISOString();
+
+      if (action === 'collect') {
+        const route = state.routes.find((r) => r.id === item.routeId);
+        const stop = route?.stops.find((s) => s.id === item.stopId);
+        const vehicle = route ? state.vehicles.find((v) => v.id === route.vehicleId) : undefined;
+        if (!route || !stop || !vehicle) {
+          results.push({ idempotencyKey: key, status: 'conflict', messageUz: 'Reys yoki nuqta topilmadi.' });
+          continue;
+        }
+        if (route.status !== 'Jarayonda') {
+          results.push({ idempotencyKey: key, status: 'conflict', messageUz: `Reys holati "${route.status}" — ijroda emas.` });
+          continue;
+        }
+        if (stop.status !== 'Kutilmoqda') {
+          results.push({ idempotencyKey: key, status: 'conflict', messageUz: `Nuqta allaqachon "${stop.status}" holatida.` });
+          continue;
+        }
+        const kg = Math.round(Number(item.payload?.actualKg ?? stop.estimatedKg));
+        if (!Number.isFinite(kg) || kg <= 0) {
+          results.push({ idempotencyKey: key, status: 'conflict', messageUz: 'Vazn qiymati noto‘g‘ri.' });
+          continue;
+        }
+        const loadCheck = canLoadStopOnVehicle(vehicle, kg);
+        if (!loadCheck.allowed) {
+          results.push({
+            idempotencyKey: key,
+            status: 'conflict',
+            messageUz: `Sig‘im chegarasi: bo‘sh ${loadCheck.remainingCapacityKg} kg, so‘ralgan ${kg} kg.`,
+          });
+          continue;
+        }
+        stop.status = 'Olindi';
+        stop.actualKg = kg;
+        stop.completedAt = item.createdAt || nowIso;
+        stop.syncedFromOfflineQueue = true;
+        vehicle.currentLoadKg += kg;
+        if (vehicle.currentLoadKg >= vehicle.capacityKg * 0.98) vehicle.isFull = true;
+        route.totalActualKg = route.stops
+          .filter((s) => s.status === 'Olindi')
+          .reduce((s, st) => s + (st.actualKg ?? st.estimatedKg), 0);
+        if (stop.kind === 'xonadon') {
+          const hh = state.households.find((h) => h.id === stop.targetId);
+          if (hh) {
+            hh.lastCollectedAt = stop.completedAt ?? nowIso;
+            hh.requiresPickup = false;
+            hh.mandatoryDeadline = computeNextDeadlineAfterActualCollection(
+              hh,
+              Date.now(),
+              state.legalComplianceConfig
+            );
+          }
+          if (stop.requestId) {
+            const rq = state.requests.find((r) => r.id === stop.requestId);
+            if (rq) {
+              rq.status = 'YigibOlingan';
+              rq.actualCollectedKg = kg;
+              rq.collectedAt = stop.completedAt;
+            }
+          } else {
+            const createdReq = {
+              id: `req-off-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+              householdId: stop.targetId,
+              mahallaId: stop.mahallaId,
+              streetId: stop.streetId,
+              estimatedKg: stop.estimatedKg,
+              quantityLabel: `${kg} kg (oflayn sinxron)`,
+              notes: `${route.code} reysi oflayn navbatdan sinxronlandi`,
+              status: 'YigibOlingan' as const,
+              mandatoryDeadline: stop.mandatoryDeadline,
+              createdAt: nowIso,
+              assignedRouteId: route.id,
+              collectedAt: stop.completedAt,
+              actualCollectedKg: kg,
+              source: 'HAQIQIY' as const,
+            };
+            state.requests.unshift(createdReq);
+            stop.requestId = createdReq.id;
+          }
+        }
+        state.processedIdempotencyKeys[key] = { processedAt: nowIso, action };
+        results.push({ idempotencyKey: key, status: 'applied', messageUz: `${stop.label} (${kg} kg) serverda saqlandi.` });
+      } else if (action === 'no-waste') {
+        const route = state.routes.find((r) => r.id === item.routeId);
+        const stop = route?.stops.find((s) => s.id === item.stopId);
+        if (!route || !stop || route.status !== 'Jarayonda' || stop.status !== 'Kutilmoqda') {
+          results.push({ idempotencyKey: key, status: 'conflict', messageUz: 'Nuqta qayta ishlash uchun yaroqsiz.' });
+          continue;
+        }
+        stop.status = 'ChiqindiYoq';
+        stop.actualKg = 0;
+        stop.completedAt = item.createdAt || nowIso;
+        stop.syncedFromOfflineQueue = true;
+        stop.notes = String(item.payload?.reason || 'Oflayn rejimda: chiqindi yo‘q').slice(0, 180);
+        // Never reset legal deadline on uncollected stop
+        if (stop.kind === 'xonadon') {
+          const hh = state.households.find((h) => h.id === stop.targetId);
+          if (hh) hh.requiresPickup = false;
+        }
+        state.processedIdempotencyKeys[key] = { processedAt: nowIso, action };
+        results.push({ idempotencyKey: key, status: 'applied', messageUz: `${stop.label} — chiqindi yo‘q sifatida sinxronlandi.` });
+      } else if (action === 'qr-scan') {
+        const route = state.routes.find((r) => r.id === item.routeId);
+        const stop = route?.stops.find((s) => s.id === item.stopId);
+        const hh = stop ? state.households.find((h) => h.id === stop.targetId) : undefined;
+        const token = String(item.payload?.qrToken ?? '').trim().toUpperCase();
+        if (!route || !stop || !hh || token !== hh.qrToken.toUpperCase()) {
+          results.push({ idempotencyKey: key, status: 'conflict', messageUz: 'QR kod yoki nuqta mos kelmadi.' });
+          continue;
+        }
+        stop.qrScannedAt = item.createdAt || nowIso;
+        stop.qrToken = hh.qrToken;
+        stop.qrVerifiedByDriverId = route.driverId ?? 'drv-unknown';
+        stop.syncedFromOfflineQueue = true;
+        hh.lastQrScannedAt = stop.qrScannedAt;
+        state.processedIdempotencyKeys[key] = { processedAt: nowIso, action };
+        results.push({ idempotencyKey: key, status: 'applied', messageUz: `${hh.code} QR skaneri sinxronlandi.` });
+      } else {
+        results.push({ idempotencyKey: key, status: 'conflict', messageUz: `Noma’lum oflayn amal: ${action}` });
+      }
+    }
+
+    const saved = saveSession(state);
+    res.json({ results, ...buildPayload(saved) });
+  });
+
+  // 15. Fleet Maintenance endpoints
+  app.post('/api/maintenance/records', (req, res) => {
+    const sid = getOrIssueSessionId(req, res);
+    const state = loadOrCreateSession(sid);
+    const {
+      vehicleId,
+      type,
+      description,
+      costUzs,
+      mileageAtServiceKm,
+      workingHoursAtService,
+      performedBy,
+      setUnderMaintenance,
+      completed,
+    } = req.body ?? {};
+
+    const vehicle = state.vehicles.find((v) => v.id === vehicleId);
+    if (!vehicle) return res.status(404).json({ error: 'Texnika topilmadi.' });
+
+    const validTypes: MaintenanceRecordType[] = [
+      'RejaliTO',
+      'Tamirlash',
+      'TexnikKorik',
+      'ShinaGidravlika',
+    ];
+    if (!validTypes.includes(type)) {
+      return res.status(400).json({ error: 'Texnik xizmat turini tanlang.' });
+    }
+    if (typeof description !== 'string' || description.trim().length < 4) {
+      return res.status(400).json({ error: 'Bajarilgan ish tavsifini kiriting.' });
+    }
+    const cost = Number(costUzs);
+    if (!Number.isFinite(cost) || cost < 0 || cost > 500_000_000) {
+      return res.status(400).json({ error: 'Ta’mir xarajati noto‘g‘ri.' });
+    }
+    const km =
+      mileageAtServiceKm !== undefined && Number(mileageAtServiceKm) >= 0
+        ? Math.round(Number(mileageAtServiceKm))
+        : vehicle.mileageKm;
+    const hrs =
+      workingHoursAtService !== undefined && Number(workingHoursAtService) >= 0
+        ? Math.round(Number(workingHoursAtService))
+        : vehicle.workingHours;
+
+    const record = {
+      id: `mnt-${Date.now()}`,
+      vehicleId: vehicle.id,
+      date: new Date().toISOString().slice(0, 10),
+      type: type as MaintenanceRecordType,
+      description: description.trim().slice(0, 300),
+      costUzs: Math.round(cost),
+      mileageAtServiceKm: km,
+      workingHoursAtService: hrs,
+      performedBy:
+        typeof performedBy === 'string' && performedBy.trim()
+          ? performedBy.trim().slice(0, 80)
+          : 'Ichki texnik ustaxona',
+      completed: completed !== false,
+      source: 'HAQIQIY' as const,
+    };
+
+    state.maintenanceRecords.unshift(record);
+    if (km > vehicle.mileageKm) vehicle.mileageKm = km;
+    if (hrs > vehicle.workingHours) vehicle.workingHours = hrs;
+
+    if (type === 'RejaliTO' && record.completed) {
+      vehicle.nextServiceMileageKm = vehicle.mileageKm + vehicle.maintenanceIntervalKm;
+      vehicle.lastServiceWorkingHours = vehicle.workingHours;
+    }
+    if (type === 'TexnikKorik' && record.completed) {
+      vehicle.lastInspectionDate = record.date;
+      vehicle.nextInspectionDueDate = new Date(Date.now() + 180 * 24 * 3600 * 1000)
+        .toISOString()
+        .slice(0, 10);
+    }
+    if (setUnderMaintenance === true) {
+      vehicle.status = 'Tamirda';
+    } else if (setUnderMaintenance === false && vehicle.status === 'Tamirda') {
+      vehicle.status = 'Faol';
+    }
+
+    pushNotification(state, {
+      targetRole: 'dispetcher',
+      title: `Texnik xizmat qayd etildi: ${vehicle.plateNumber}`,
+      message: `${record.description} (${record.costUzs.toLocaleString('uz-UZ')} so‘m). Texnika holati: ${vehicle.status}.`,
+      relatedId: record.id,
+    });
+
+    res.status(201).json({ record, ...buildPayload(saveSession(state)) });
+  });
+
+  app.patch('/api/maintenance/vehicles/:id', (req, res) => {
+    const sid = getOrIssueSessionId(req, res);
+    const state = loadOrCreateSession(sid);
+    const vehicle = state.vehicles.find((v) => v.id === req.params.id);
+    if (!vehicle) return res.status(404).json({ error: 'Texnika topilmadi.' });
+
+    const {
+      mileageKm,
+      workingHours,
+      nextInspectionDueDate,
+      nextServiceMileageKm,
+      maintenanceIntervalKm,
+      maintenanceIntervalHours,
+      status,
+    } = req.body ?? {};
+
+    if (mileageKm !== undefined && Number.isFinite(Number(mileageKm)) && Number(mileageKm) >= 0) {
+      vehicle.mileageKm = Math.round(Number(mileageKm));
+    }
+    if (workingHours !== undefined && Number.isFinite(Number(workingHours)) && Number(workingHours) >= 0) {
+      vehicle.workingHours = Math.round(Number(workingHours));
+    }
+    if (typeof nextInspectionDueDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(nextInspectionDueDate)) {
+      vehicle.nextInspectionDueDate = nextInspectionDueDate;
+    }
+    if (nextServiceMileageKm !== undefined && Number.isFinite(Number(nextServiceMileageKm)) && Number(nextServiceMileageKm) >= 0) {
+      vehicle.nextServiceMileageKm = Math.round(Number(nextServiceMileageKm));
+    }
+    if (maintenanceIntervalKm !== undefined && Number(maintenanceIntervalKm) >= 1000) {
+      vehicle.maintenanceIntervalKm = Math.round(Number(maintenanceIntervalKm));
+    }
+    if (maintenanceIntervalHours !== undefined && Number(maintenanceIntervalHours) >= 50) {
+      vehicle.maintenanceIntervalHours = Math.round(Number(maintenanceIntervalHours));
+    }
+    if (status && ['Faol', 'Zaxira', 'Buzilgan', 'Tamirda'].includes(status)) {
+      vehicle.status = status as VehicleStatus;
+    }
+
+    res.json(buildPayload(saveSession(state)));
+  });
+
+  // 16. Landfill & Weighbridge Management endpoints
+  app.post('/api/weighbridge/facilities', (req, res) => {
+    const sid = getOrIssueSessionId(req, res);
+    const state = loadOrCreateSession(sid);
+    const { name, district, licenseCode, weighbridgeModel, dailyCapacityTons } = req.body ?? {};
+    if (typeof name !== 'string' || name.trim().length < 3) {
+      return res.status(400).json({ error: 'Poligon yoki yuk tushirish punkti nomini kiriting.' });
+    }
+    const facility = {
+      id: `fac-${Date.now()}`,
+      name: name.trim().slice(0, 120),
+      district: typeof district === 'string' && district.trim() ? district.trim().slice(0, 80) : 'Toshkent viloyati',
+      licenseCode:
+        typeof licenseCode === 'string' && licenseCode.trim()
+          ? licenseCode.trim().toUpperCase().slice(0, 30)
+          : `POL-${Date.now().toString().slice(-4)}`,
+      weighbridgeModel:
+        typeof weighbridgeModel === 'string' && weighbridgeModel.trim()
+          ? weighbridgeModel.trim().slice(0, 80)
+          : 'CAS RW-60T Elektron tarozi',
+      authorized: true,
+      dailyCapacityTons: Number(dailyCapacityTons) > 0 ? Math.round(Number(dailyCapacityTons)) : 200,
+      source: 'HAQIQIY' as const,
+    };
+    state.disposalFacilities.unshift(facility);
+    res.status(201).json({ facility, ...buildPayload(saveSession(state)) });
+  });
+
+  app.post('/api/weighbridge/tickets', (req, res) => {
+    const sid = getOrIssueSessionId(req, res);
+    const state = loadOrCreateSession(sid);
+    const { facilityId, vehicleId, routeId, grossWeightKg, tareWeightKg, operatorName, notes } =
+      req.body ?? {};
+
+    const facility = state.disposalFacilities.find((f) => f.id === facilityId && f.authorized);
+    if (!facility) {
+      return res.status(400).json({ error: 'Vakolatli poligon yoki yuk tushirish punkti tanlanmadi.' });
+    }
+    const vehicle = state.vehicles.find((v) => v.id === vehicleId);
+    if (!vehicle) return res.status(404).json({ error: 'Texnika topilmadi.' });
+
+    const gross = Math.round(Number(grossWeightKg));
+    const tare = Math.round(Number(tareWeightKg));
+    if (!Number.isFinite(gross) || !Number.isFinite(tare) || gross <= tare || tare < 1500) {
+      return res.status(400).json({
+        error: 'Kirish vazni (brutto) chiqish vaznidan (tara >= 1 500 kg) katta bo‘lishi shart.',
+      });
+    }
+    const netWeightKg = gross - tare;
+    if (netWeightKg > vehicle.capacityKg * 1.25) {
+      return res.status(400).json({
+        error: `Netto vazn (${netWeightKg} kg) texnika konstruktiv sig‘imidan keskin oshgan. Tarozi qiymatlarini tekshiring.`,
+      });
+    }
+
+    const linkedRoute = routeId
+      ? state.routes.find((r) => r.id === routeId)
+      : state.routes.find(
+          (r) => r.vehicleId === vehicle.id && (r.status === 'Jarayonda' || r.status === 'Tasdiqlangan')
+        );
+
+    const nowIso = new Date().toISOString();
+    const seq = String((state.weighbridgeTickets?.length ?? 0) + 1).padStart(4, '0');
+    const receiptNumber = `WB-2026-${seq}`;
+
+    const ticket = {
+      id: `wbt-${Date.now()}`,
+      receiptNumber,
+      facilityId: facility.id,
+      facilityName: facility.name,
+      vehicleId: vehicle.id,
+      vehiclePlate: vehicle.plateNumber,
+      routeId: linkedRoute?.id ?? null,
+      routeCode: linkedRoute?.code ?? null,
+      driverId: vehicle.driverId,
+      grossWeightKg: gross,
+      tareWeightKg: tare,
+      netWeightKg,
+      operatorName:
+        typeof operatorName === 'string' && operatorName.trim()
+          ? operatorName.trim().slice(0, 80)
+          : 'Poligon tarozi operatori',
+      timestamp: nowIso,
+      notes: typeof notes === 'string' ? notes.trim().slice(0, 200) : '',
+      source: 'HAQIQIY' as const,
+    };
+
+    state.weighbridgeTickets.unshift(ticket);
+
+    // Connect weighbridge unloading directly to vehicle payload capacity & subsequent route authorization
+    if (linkedRoute) {
+      linkedRoute.unloadEvents.push({
+        id: `unl-wb-${Date.now()}`,
+        timestamp: nowIso,
+        unloadedKg: netWeightKg,
+        facilityId: facility.id,
+        facilityName: facility.name,
+        receiptNumber,
+        recordedByDriverId: vehicle.driverId ?? 'drv-unknown',
+        measurementType: 'HAQIQIY',
+      });
+    }
+    vehicle.totalUnloadedKg += netWeightKg;
+    vehicle.currentLoadKg = 0;
+    vehicle.isFull = false;
+
+    pushNotification(state, {
+      targetRole: 'dispetcher',
+      title: `Poligon tarozi kvitansiyasi: ${receiptNumber}`,
+      message: `${vehicle.plateNumber} — ${facility.name}: Brutto ${gross} kg, Tara ${tare} kg, Netto ${netWeightKg} kg. Texnika sig‘imi bo‘shatildi va keyingi reysga ruxsat berildi.`,
+      relatedId: ticket.id,
+    });
+
+    res.status(201).json({ ticket, ...buildPayload(saveSession(state)) });
+  });
+
+  // 17. Telegram Mini App Auth & Status
+  app.get('/api/telegram/status', (_req, res) => {
+    res.json(getTelegramIntegrationStatus());
+  });
+
+  app.post('/api/telegram/auth', (req, res) => {
+    const initData = String(req.body?.initData ?? '');
+    const result = validateTelegramInitData(initData);
+    if (!result.configured) {
+      return res.status(503).json(result);
+    }
+    if (!result.valid) {
+      return res.status(401).json(result);
+    }
+    res.json(result);
+  });
+
+  // 18. Government System Integration Readiness (Toza Makon Adapter + Safe Export/Import)
+  app.get('/api/integrations/gov/status', (_req, res) => {
+    res.json(getGovIntegrationStatus());
+  });
+
+  app.get('/api/integrations/export', (req, res) => {
+    const sid = getOrIssueSessionId(req, res);
+    const state = loadOrCreateSession(sid);
+    const scopeParam = String(req.query.scope ?? 'compliance');
+    const formatParam = String(req.query.format ?? 'json');
+
+    const scope: 'compliance' | 'routes' | 'weighbridge' =
+      scopeParam === 'routes' || scopeParam === 'weighbridge' ? scopeParam : 'compliance';
+    const format: 'json' | 'csv' = formatParam === 'csv' ? 'csv' : 'json';
+
+    const exported = buildGovExportData(state, scope, format);
+    state.govSyncAudit.unshift({
+      id: `gov-${Date.now()}`,
+      direction: 'Eksport',
+      scope,
+      format: format.toUpperCase() as 'JSON' | 'CSV',
+      recordCount: exported.recordCount,
+      actor: 'Administrator / Hududiy nazorat',
+      timestamp: new Date().toISOString(),
+      summary: `${scope} hisoboti (${exported.recordCount} yozuv) ${format.toUpperCase()} formatda eksport qilindi.`,
+    });
+    if (state.govSyncAudit.length > 30) state.govSyncAudit = state.govSyncAudit.slice(0, 30);
+    saveSession(state);
+
+    res.setHeader('Content-Type', exported.contentType);
+    res.setHeader('Content-Disposition', `attachment; filename="${exported.filename}"`);
+    res.send(exported.body);
+  });
+
+  app.post('/api/integrations/import', (req, res) => {
+    const sid = getOrIssueSessionId(req, res);
+    const state = loadOrCreateSession(sid);
+    const payload = req.body?.data;
+    if (!payload || typeof payload !== 'object') {
+      return res.status(400).json({ error: 'Import JSON obyekti topilmadi.' });
+    }
+
+    let importedCount = 0;
+    const summaryParts: string[] = [];
+
+    if (Array.isArray(payload.disposalFacilities)) {
+      for (const f of payload.disposalFacilities.slice(0, 20)) {
+        if (typeof f?.name === 'string' && f.name.trim().length >= 3) {
+          const exists = state.disposalFacilities.some(
+            (ex) => ex.licenseCode.toLowerCase() === String(f.licenseCode ?? '').toLowerCase()
+          );
+          if (!exists) {
+            state.disposalFacilities.push({
+              id: `fac-imp-${Date.now()}-${importedCount}`,
+              name: f.name.trim().slice(0, 120),
+              district: String(f.district ?? 'Toshkent').slice(0, 80),
+              licenseCode: String(f.licenseCode ?? `IMP-${importedCount + 1}`).toUpperCase().slice(0, 30),
+              weighbridgeModel: String(f.weighbridgeModel ?? 'Elektron tarozi').slice(0, 80),
+              authorized: true,
+              dailyCapacityTons: Number(f.dailyCapacityTons) > 0 ? Math.round(Number(f.dailyCapacityTons)) : 150,
+              source: 'HAQIQIY',
+            });
+            importedCount += 1;
+          }
+        }
+      }
+      if (importedCount > 0) summaryParts.push(`${importedCount} ta poligon`);
+    }
+
+    if (Array.isArray(payload.tariffs)) {
+      let tariffUpdates = 0;
+      for (const t of payload.tariffs.slice(0, 20)) {
+        const existing = state.tariffs.find((ex) => ex.code === String(t?.code ?? ''));
+        const price = Number(t?.priceUzs);
+        if (existing && Number.isFinite(price) && price >= 1000) {
+          existing.priceUzs = Math.round(price);
+          tariffUpdates += 1;
+          importedCount += 1;
+        }
+      }
+      if (tariffUpdates > 0) summaryParts.push(`${tariffUpdates} ta rasmiy tarif yangilandi`);
+    }
+
+    if (importedCount === 0) {
+      return res.status(400).json({
+        error: 'Import faylida yaroqli yangi poligon (disposalFacilities) yoki mavjud tarif kodi (tariffs) topilmadi.',
+      });
+    }
+
+    state.govSyncAudit.unshift({
+      id: `gov-imp-${Date.now()}`,
+      direction: 'Import',
+      scope: 'registry',
+      format: 'JSON',
+      recordCount: importedCount,
+      actor: 'Administrator',
+      timestamp: new Date().toISOString(),
+      summary: `Tekshirilgan JSON import: ${summaryParts.join(', ')}.`,
+    });
+
+    res.json({ importedCount, ...buildPayload(saveSession(state)) });
+  });
+
+  // 19. Enterprise Management (Organizations, Staff Invitations, Role Management, Access Revocation, SaaS Pricing)
+  app.post('/api/enterprise/organizations', (req, res) => {
+    const sid = getOrIssueSessionId(req, res);
+    const state = loadOrCreateSession(sid);
+    const {
+      name,
+      district,
+      licenseCode,
+      contactPhone,
+      slaTargetPercent,
+      subscriptionPlan,
+      monthlySaasFeeUzs,
+      commercialFeePerSpecialOrderPercent,
+    } = req.body ?? {};
+
+    if (typeof name !== 'string' || name.trim().length < 3) {
+      return res.status(400).json({ error: 'Korxona nomini kamida 3 ta belgi bilan kiriting.' });
+    }
+    const plan: 'Pilot' | 'Standart' | 'Korporativ' =
+      subscriptionPlan === 'Pilot' || subscriptionPlan === 'Korporativ'
+        ? subscriptionPlan
+        : 'Standart';
+    const defaultFee = plan === 'Korporativ' ? 12500000 : plan === 'Standart' ? 6500000 : 2900000;
+
+    const org = {
+      id: `cmp-${Date.now()}`,
+      name: name.trim().slice(0, 100),
+      district: typeof district === 'string' && district.trim() ? district.trim().slice(0, 80) : 'Toshkent shahri',
+      licenseCode:
+        typeof licenseCode === 'string' && licenseCode.trim()
+          ? licenseCode.trim().toUpperCase().slice(0, 30)
+          : `TSH-SAN-${Date.now().toString().slice(-3)}`,
+      slaTargetPercent:
+        Number(slaTargetPercent) >= 70 && Number(slaTargetPercent) <= 100
+          ? Math.round(Number(slaTargetPercent))
+          : 95,
+      contactPhone:
+        typeof contactPhone === 'string' && contactPhone.trim()
+          ? contactPhone.trim().slice(0, 30)
+          : '+998 71 200 00 00',
+      subscriptionPlan: plan,
+      monthlySaasFeeUzs:
+        Number(monthlySaasFeeUzs) >= 500000 ? Math.round(Number(monthlySaasFeeUzs)) : defaultFee,
+      commercialFeePerSpecialOrderPercent:
+        Number(commercialFeePerSpecialOrderPercent) >= 0 &&
+        Number(commercialFeePerSpecialOrderPercent) <= 25
+          ? Number(Number(commercialFeePerSpecialOrderPercent).toFixed(1))
+          : 8,
+      active: true,
+      source: 'HAQIQIY' as const,
+    };
+
+    state.sanitationCompanies.push(org);
+    res.status(201).json({ organization: org, ...buildPayload(saveSession(state)) });
+  });
+
+  app.patch('/api/enterprise/organizations/:id', (req, res) => {
+    const sid = getOrIssueSessionId(req, res);
+    const state = loadOrCreateSession(sid);
+    const org = state.sanitationCompanies.find((c) => c.id === req.params.id);
+    if (!org) return res.status(404).json({ error: 'Korxona topilmadi.' });
+
+    const { subscriptionPlan, monthlySaasFeeUzs, commercialFeePerSpecialOrderPercent, active } =
+      req.body ?? {};
+    if (subscriptionPlan && ['Pilot', 'Standart', 'Korporativ'].includes(subscriptionPlan)) {
+      org.subscriptionPlan = subscriptionPlan;
+    }
+    if (monthlySaasFeeUzs !== undefined && Number(monthlySaasFeeUzs) >= 0) {
+      org.monthlySaasFeeUzs = Math.round(Number(monthlySaasFeeUzs));
+    }
+    if (
+      commercialFeePerSpecialOrderPercent !== undefined &&
+      Number(commercialFeePerSpecialOrderPercent) >= 0 &&
+      Number(commercialFeePerSpecialOrderPercent) <= 25
+    ) {
+      org.commercialFeePerSpecialOrderPercent = Number(
+        Number(commercialFeePerSpecialOrderPercent).toFixed(1)
+      );
+    }
+    if (typeof active === 'boolean') org.active = active;
+
+    res.json(buildPayload(saveSession(state)));
+  });
+
+  app.post('/api/enterprise/staff/invite', (req, res) => {
+    const sid = getOrIssueSessionId(req, res);
+    const state = loadOrCreateSession(sid);
+    const { companyId, fullName, contact, role } = req.body ?? {};
+    const org = state.sanitationCompanies.find((c) => c.id === companyId);
+    if (!org) return res.status(400).json({ error: 'Korxonani tanlang.' });
+    if (typeof fullName !== 'string' || fullName.trim().length < 3) {
+      return res.status(400).json({ error: 'Xodim F.I.Sh. ni kiriting.' });
+    }
+    if (typeof contact !== 'string' || contact.trim().length < 5) {
+      return res.status(400).json({ error: 'Xodim telefon raqami yoki elektron pochtasini kiriting.' });
+    }
+    const validRoles: EnterpriseStaffRole[] = [
+      'TashkilotAdmini',
+      'Dispetcher',
+      'Haydovchi',
+      'Tahlilchi',
+      'Kuzatuvchi',
+    ];
+    if (!validRoles.includes(role)) {
+      return res.status(400).json({ error: 'Xodim rolini tanlang.' });
+    }
+
+    const member = {
+      id: `stf-${Date.now()}`,
+      companyId: org.id,
+      fullName: fullName.trim().slice(0, 80),
+      contact: contact.trim().slice(0, 100),
+      role: role as EnterpriseStaffRole,
+      status: 'TaklifQilingan' as const,
+      inviteCode: `OK-INV-${Math.random().toString(36).slice(2, 6).toUpperCase()}`,
+      invitedAt: new Date().toISOString(),
+      revokedAt: null,
+      source: 'HAQIQIY' as const,
+    };
+
+    state.enterpriseStaff.unshift(member);
+    res.status(201).json({ member, ...buildPayload(saveSession(state)) });
+  });
+
+  app.patch('/api/enterprise/staff/:id', (req, res) => {
+    const sid = getOrIssueSessionId(req, res);
+    const state = loadOrCreateSession(sid);
+    const member = state.enterpriseStaff.find((s) => s.id === req.params.id);
+    if (!member) return res.status(404).json({ error: 'Xodim topilmadi.' });
+
+    const { role, status } = req.body ?? {};
+    const validRoles: EnterpriseStaffRole[] = [
+      'TashkilotAdmini',
+      'Dispetcher',
+      'Haydovchi',
+      'Tahlilchi',
+      'Kuzatuvchi',
+    ];
+    if (role && validRoles.includes(role)) {
+      member.role = role;
+    }
+    if (status && ['TaklifQilingan', 'Faol', 'BekorQilingan'].includes(status)) {
+      member.status = status;
+      if (status === 'BekorQilingan') {
+        member.revokedAt = new Date().toISOString();
+      } else {
+        member.revokedAt = null;
+      }
+    }
+
+    res.json(buildPayload(saveSession(state)));
+  });
+
   app.get('/health', (_req, res) => {
     res.status(200).json({ ok: true });
   });
 
-  // Vite dev middleware vs static production serving (also detect Cloud Run via K_SERVICE)
-  const isProd =
-    process.env.NODE_ENV === 'production' || Boolean(process.env.K_SERVICE);
-  if (!isProd) {
+  // Serve built dist/ only when running in production AND dist/index.html actually exists;
+  // otherwise mount Vite dev middleware so dev previews never hit ENOENT on dist/index.html.
+  const distPath = path.resolve(process.cwd(), 'dist');
+  const distIndexPath = path.join(distPath, 'index.html');
+  const useStaticDist =
+    (process.env.NODE_ENV === 'production' || Boolean(process.env.K_SERVICE)) &&
+    fs.existsSync(distIndexPath);
+
+  if (!useStaticDist) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
@@ -1701,10 +2745,9 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    const distPath = path.resolve(process.cwd(), 'dist');
     app.use(express.static(distPath));
     app.get('*', (_req, res) => {
-      res.sendFile(path.join(distPath, 'index.html'));
+      res.sendFile(distIndexPath);
     });
   }
 

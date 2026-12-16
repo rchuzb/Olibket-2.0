@@ -2,14 +2,34 @@ export type RoleId = 'aholi' | 'haydovchi' | 'dispetcher' | 'biznes' | 'admin';
 
 export type AppViewId =
   | RoleId
+  | 'control-tower'
   | 'simulator'
   | 'forecast'
   | 'heatmap'
   | 'environment'
-  | 'regional';
+  | 'regional'
+  | 'maintenance'
+  | 'weighbridge'
+  | 'enterprise'
+  | 'telegram'
+  | 'gov-integration';
 
 export type DataSourceTag = 'HAQIQIY' | 'TAXMINIY' | 'DEMO';
 export type CoordinateSourceTag = 'SINTETIK_DEMO' | 'HAQIQIY_GPS';
+
+// Resolution No. 95 (06.02.2019), paragraph 16, as amended by Resolution No. 648 (16.10.2025)
+export type ServicePointCategory =
+  | 'shahar_xonadon'
+  | 'boshqa_xonadon'
+  | 'shahar_punkt'
+  | 'boshqa_punkt';
+
+export interface LegalComplianceConfig {
+  resolutionReference: string;
+  officialSourceUrl: string;
+  maxDaysByCategory: Record<ServicePointCategory, number>;
+  alertBeforeHours: number;
+}
 
 export interface SanitationCompany {
   id: string;
@@ -18,6 +38,32 @@ export interface SanitationCompany {
   licenseCode: string;
   slaTargetPercent: number;
   contactPhone: string;
+  subscriptionPlan?: 'Pilot' | 'Standart' | 'Korporativ';
+  monthlySaasFeeUzs?: number;
+  commercialFeePerSpecialOrderPercent?: number;
+  active?: boolean;
+  source: DataSourceTag;
+}
+
+export type EnterpriseStaffRole =
+  | 'TashkilotAdmini'
+  | 'Dispetcher'
+  | 'Haydovchi'
+  | 'Tahlilchi'
+  | 'Kuzatuvchi';
+
+export type EnterpriseMemberStatus = 'TaklifQilingan' | 'Faol' | 'BekorQilingan';
+
+export interface EnterpriseStaffMember {
+  id: string;
+  companyId: string;
+  fullName: string;
+  contact: string;
+  role: EnterpriseStaffRole;
+  status: EnterpriseMemberStatus;
+  inviteCode: string;
+  invitedAt: string;
+  revokedAt?: string | null;
   source: DataSourceTag;
 }
 
@@ -37,6 +83,8 @@ export interface Mahalla {
   city: string;
   scheduleDays: string;
   sanitationCompanyId: string;
+  defaultServiceCategory?: ServicePointCategory;
+  localScheduleIntervalDays?: number | null;
   centerLat: number;
   centerLng: number;
   coordinateSource: CoordinateSourceTag;
@@ -57,6 +105,7 @@ export interface Street {
 export interface Household {
   id: string;
   code: string;
+  qrToken: string;
   mahallaId: string;
   streetId: string;
   houseNumber: number;
@@ -64,10 +113,14 @@ export interface Household {
   phone: string;
   residentCount: number;
   avgWasteKg: number;
+  serviceCategory: ServicePointCategory;
+  localScheduleIntervalDays?: number | null;
   nextScheduledDate: string;
   mandatoryDeadline: string;
   lastCollectedAt: string | null;
   lastConfirmedAt: string | null;
+  lastQrScannedAt?: string | null;
+  lastQrScannedByDriverId?: string | null;
   requiresPickup: boolean;
   lat: number;
   lng: number;
@@ -77,6 +130,26 @@ export interface Household {
 
 export type VehicleType = 'Maishiy' | 'Maxsus';
 export type VehicleStatus = 'Faol' | 'Zaxira' | 'Buzilgan' | 'Tamirda';
+
+export type MaintenanceRecordType =
+  | 'RejaliTO'
+  | 'Tamirlash'
+  | 'TexnikKorik'
+  | 'ShinaGidravlika';
+
+export interface VehicleMaintenanceRecord {
+  id: string;
+  vehicleId: string;
+  date: string;
+  type: MaintenanceRecordType;
+  description: string;
+  costUzs: number;
+  mileageAtServiceKm: number;
+  workingHoursAtService: number;
+  performedBy: string;
+  completed: boolean;
+  source: DataSourceTag;
+}
 
 export interface Vehicle {
   id: string;
@@ -92,10 +165,33 @@ export interface Vehicle {
   driverId: string | null;
   isFull: boolean;
   totalUnloadedKg: number;
+  mileageKm: number;
+  workingHours: number;
+  lastInspectionDate: string;
+  nextInspectionDueDate: string;
+  nextServiceMileageKm: number;
+  maintenanceIntervalKm: number;
+  maintenanceIntervalHours: number;
+  lastServiceWorkingHours: number;
   source: DataSourceTag;
 }
 
 export type DriverAvailability = 'Bosh' | 'Reysdagi' | 'DamOlishda';
+
+export interface DriverGpsTelemetry {
+  driverId: string;
+  vehicleId: string | null;
+  routeId: string | null;
+  lat: number;
+  lng: number;
+  accuracyMeters: number;
+  speedKmh?: number | null;
+  timestamp: string;
+  shiftActive: boolean;
+  etaMinutes?: number | null;
+  etaSource?: 'YO_L_MARSHRUTI' | 'TOGRI_CHIZIQ_TAXMIN' | 'MAVJUD_EMAS';
+  source: 'HAQIQIY_GPS';
+}
 
 export interface Driver {
   id: string;
@@ -104,6 +200,7 @@ export interface Driver {
   licenseCategory: string;
   availability: DriverAvailability;
   assignedVehicleId: string | null;
+  sanitationCompanyId?: string;
   source: DataSourceTag;
 }
 
@@ -130,6 +227,7 @@ export interface CollectionRequest {
   actualCollectedKg?: number | null;
   collectedAt?: string | null;
   confirmedByResidentAt?: string | null;
+  channel?: 'Veb' | 'Telegram' | 'Ovozli' | 'FotoAI';
   source: DataSourceTag;
 }
 
@@ -143,6 +241,7 @@ export interface Complaint {
   status: ComplaintStatus;
   createdAt: string;
   resolutionNote?: string;
+  channel?: 'Veb' | 'Telegram' | 'Ovozli';
   source: DataSourceTag;
 }
 
@@ -177,6 +276,10 @@ export interface RouteStop {
   mandatoryDeadline: string;
   preservedFromRouteId?: string | null;
   completedAt?: string | null;
+  qrScannedAt?: string | null;
+  qrToken?: string | null;
+  qrVerifiedByDriverId?: string | null;
+  syncedFromOfflineQueue?: boolean;
   notes?: string;
 }
 
@@ -184,9 +287,41 @@ export interface UnloadEvent {
   id: string;
   timestamp: string;
   unloadedKg: number;
+  facilityId?: string;
   facilityName: string;
+  receiptNumber?: string;
   recordedByDriverId: string;
   measurementType: 'HAQIQIY' | 'TAXMINIY';
+}
+
+export interface DisposalFacility {
+  id: string;
+  name: string;
+  district: string;
+  licenseCode: string;
+  weighbridgeModel: string;
+  authorized: boolean;
+  dailyCapacityTons: number;
+  source: DataSourceTag;
+}
+
+export interface WeighbridgeTicket {
+  id: string;
+  receiptNumber: string;
+  facilityId: string;
+  facilityName: string;
+  vehicleId: string;
+  vehiclePlate: string;
+  routeId?: string | null;
+  routeCode?: string | null;
+  driverId?: string | null;
+  grossWeightKg: number;
+  tareWeightKg: number;
+  netWeightKg: number;
+  operatorName: string;
+  timestamp: string;
+  notes?: string;
+  source: DataSourceTag;
 }
 
 export type RouteStatus =
@@ -368,17 +503,53 @@ export interface CopilotMessage {
   geminiError?: string | null;
 }
 
+export type WastePhotoCategory =
+  | 'Maishiy'
+  | 'Qurilish'
+  | 'YirikGabarit'
+  | 'QaytaIshlanadigan'
+  | 'NomalumTekshiruv';
+
+export type WasteImageCategory = WastePhotoCategory;
+
+export interface WasteClassificationResult {
+  category: WastePhotoCategory;
+  categoryLabelUz: string;
+  confidencePercent: number;
+  reasoningUz: string;
+  recommendedChannel: 'MaishiySorov' | 'MaxsusBuyurtma' | 'QoldaTekshiruv';
+  weightDisclaimerUz: string;
+  provider: 'Gemini';
+}
+
+export interface GovSyncAuditEntry {
+  id: string;
+  direction: 'Eksport' | 'Import';
+  scope: string;
+  format: 'JSON' | 'CSV';
+  recordCount: number;
+  actor: string;
+  timestamp: string;
+  summary: string;
+}
+
 export interface AppState {
   sessionId: string;
   createdAt: string;
   updatedAt: string;
+  legalComplianceConfig: LegalComplianceConfig;
   sanitationCompanies: SanitationCompany[];
+  enterpriseStaff: EnterpriseStaffMember[];
   emissionsConfig: EmissionsConfig;
   mahallas: Mahalla[];
   streets: Street[];
   households: Household[];
   vehicles: Vehicle[];
+  maintenanceRecords: VehicleMaintenanceRecord[];
   drivers: Driver[];
+  driverTelemetry: Record<string, DriverGpsTelemetry>;
+  disposalFacilities: DisposalFacility[];
+  weighbridgeTickets: WeighbridgeTicket[];
   requests: CollectionRequest[];
   complaints: Complaint[];
   notifications: NotificationItem[];
@@ -390,4 +561,6 @@ export interface AppState {
   tariffs: Tariff[];
   lastAiSummary: AiPlanSummary | null;
   copilotHistory: CopilotMessage[];
+  processedIdempotencyKeys: Record<string, { processedAt: string; action: string }>;
+  govSyncAudit: GovSyncAuditEntry[];
 }

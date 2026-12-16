@@ -2,17 +2,23 @@ import { useState, type ReactNode } from 'react';
 import {
   Activity,
   BarChart3,
+  Briefcase,
   Building2,
   Cpu,
   Globe2,
   Home,
+  Landmark,
   LayoutGrid,
   Leaf,
   Map as MapIcon,
   Menu,
+  Radio,
   RotateCcw,
+  Scale,
   ShieldCheck,
+  Smartphone,
   Truck,
+  Wrench,
   X,
 } from 'lucide-react';
 import type { AppViewId, RoleId } from '../shared/types';
@@ -38,11 +44,20 @@ const NAV_ROLES: Array<{ id: RoleId; label: string; desc: string; icon: typeof H
 ];
 
 const NAV_INTELLIGENCE: Array<{ id: AppViewId; label: string; desc: string; icon: typeof Home }> = [
+  { id: 'control-tower', label: 'Boshqaruv minorasi', desc: 'Control Tower · VMQ 95/648', icon: Radio },
   { id: 'simulator', label: 'AI simulyator', desc: 'Samaradorlik taqqoslash', icon: BarChart3 },
   { id: 'forecast', label: 'To‘planish prognozi', desc: '24 / 48 / 72 soat', icon: Activity },
   { id: 'heatmap', label: 'Mahalla xaritasi', desc: 'Leaflet issiqlik xaritasi', icon: MapIcon },
   { id: 'environment', label: 'Ekologik ta’sir', desc: 'Yoqilg‘i va CO2 hisobi', icon: Leaf },
   { id: 'regional', label: 'Hududiy monitoring', desc: 'Davlat va SLA nazorati', icon: Globe2 },
+];
+
+const NAV_ENTERPRISE: Array<{ id: AppViewId; label: string; desc: string; icon: typeof Home }> = [
+  { id: 'maintenance', label: 'Texnik xizmat', desc: 'Avtopark TO va ta’mir', icon: Wrench },
+  { id: 'weighbridge', label: 'Poligon va tarozi', desc: 'Brutto / Tara / Netto', icon: Scale },
+  { id: 'enterprise', label: 'Korxona (SaaS)', desc: 'Tashkilot va xodimlar', icon: Briefcase },
+  { id: 'telegram', label: 'Telegram Mini App', desc: 'Mobil aholi interfeysi', icon: Smartphone },
+  { id: 'gov-integration', label: 'Davlat integratsiyasi', desc: 'Toza Makon · Eksport', icon: Landmark },
 ];
 
 export function WorkspaceShell({
@@ -123,6 +138,8 @@ export function WorkspaceShell({
           {renderNavSection('Rolni tezkor almashtirish', NAV_ROLES)}
           <div className="h-px bg-[#E7F0EA] mx-2" />
           {renderNavSection('AI intellekt va monitoring', NAV_INTELLIGENCE)}
+          <div className="h-px bg-[#E7F0EA] mx-2" />
+          {renderNavSection('Operatsion va korporativ', NAV_ENTERPRISE)}
         </nav>
 
         <div className="p-4 border-t border-[#DCE7E0] space-y-2.5">
@@ -177,6 +194,8 @@ export function WorkspaceShell({
               {renderNavSection('Rollar', NAV_ROLES, true)}
               <div className="h-px bg-[#DCE7E0]" />
               {renderNavSection('AI intellekt va monitoring', NAV_INTELLIGENCE, true)}
+              <div className="h-px bg-[#DCE7E0]" />
+              {renderNavSection('Operatsion va korporativ', NAV_ENTERPRISE, true)}
             </div>
             <div className="p-4 border-t border-[#DCE7E0]">
               <button

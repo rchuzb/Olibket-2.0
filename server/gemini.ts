@@ -10,6 +10,8 @@ import type {
   CopilotMessage,
   CopilotProposalAction,
   RoutePlan,
+  WasteClassificationResult,
+  WastePhotoCategory,
 } from '../src/shared/types.ts';
 import {
   buildBreakdownRecoveryProposals,
@@ -44,6 +46,22 @@ function getClient(): GoogleGenAI | null {
   }
   return new GoogleGenAI({
     apiKey,
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+}
+
+function getAudioClient(): GoogleGenAI | null {
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
+    return null;
+  }
+  return new GoogleGenAI({
+    apiKey,
+    apiVersion: 'v1beta',
     httpOptions: {
       headers: {
         'User-Agent': 'aistudio-build',
@@ -664,5 +682,327 @@ export async function runVirtualDispatcherCopilot(
     };
   } catch (err) {
     return buildDeterministicCopilotFallback(state, userMessage, formatGeminiError(err));
+  }
+}
+
+// ============================================================================
+// MULTIMODAL WASTE PHOTO CLASSIFICATION (Interactions API)
+// ============================================================================
+
+const WASTE_PHOTO_LABELS: Record<WastePhotoCategory, string> = {
+  Maishiy: 'Maishiy chiqindi',
+  Qurilish: 'Qurilish chiqindisi',
+  YirikGabarit: 'Yirik gabaritli chiqindi (mebel/texnika)',
+  QaytaIshlanadigan: 'Qayta ishlanadigan materiallar (plastik/qog‘oz/shisha)',
+  NomalumTekshiruv: 'Noma’lum yoki cheklangan chiqindi (qo‘lda tekshiruv talab etiladi)',
+};
+
+const WEIGHT_DISCLAIMER_UZ =
+  'Muhim: Fotosurat orqali chiqindining aniq vazni (kg) aniqlab bo‘lmaydi. Vaznni taxminan kiriting; aniq vazn yig‘im yoki poligon tarozisida o‘lchanadi.';
+
+export async function classifyWasteImageWithGemini(
+  base64Data: string,
+  mimeType: string
+): Promise<{ ok: true; result: WasteClassificationResult } | { ok: false; errorMessage: string }> {
+  const ai = getClient();
+  if (!ai) {
+    return {
+      ok: false,
+      errorMessage:
+        'GEMINI_API_KEY sozlanmagan. Fotosurat tahlili uchun server API kalitini tekshiring yoki chiqindi turini qo‘lda tanlang.',
+    };
+  }
+
+  try {
+    const interaction = await Promise.race([
+      ai.interactions.create({
+        model: 'gemini-4-hydrogen',
+        store: false,
+        system_instruction:
+          'Siz OlibKet chiqindi tasniflash yordamchisisiz. Taqdim etilgan fotosuratni diqqat bilan tahlil qilib, chiqindini faqat quyidagi 5 ta toifadan biriga ajrating: Maishiy, Qurilish, YirikGabarit, QaytaIshlanadigan, NomalumTekshiruv (xavfli, kimyoviy, tibbiy yoki noaniq chiqindi bo‘lsa). HECH QACHON fotosuratdan aniq vazn (kg) da’vo qilmang. Javobni o‘zbek lotin alifbosida va qat’iy JSON shaklida bering.',
+        input: [
+          {
+            type: 'image',
+            mime_type: mimeType,
+            data: base64Data,
+          },
+          {
+            type: 'text',
+            text: 'Ushbu chiqindi fotosuratini tasniflang, ishonchlilik foizini (0-100) va qisqa o‘zbekcha izohni JSON shaklida qaytaring.',
+          },
+        ],
+        generation_config: {
+          thinking_level: 'low',
+        },
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
+            properties: {
+              category: {
+                type: 'string',
+                enum: [
+                  'Maishiy',
+                  'Qurilish',
+                  'YirikGabarit',
+                  'QaytaIshlanadigan',
+                  'NomalumTekshiruv',
+                ],
+              },
+              confidencePercent: { type: 'integer' },
+              reasoningUz: { type: 'string' },
+            },
+            required: ['category', 'confidencePercent', 'reasoningUz'],
+          },
+        },
+      }),
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error('TIMEOUT_503')), 15000)
+      ),
+    ]);
+
+    const raw = (interaction.output_text ?? '').trim();
+    if (!raw) {
+      return { ok: false, errorMessage: 'Gemini modeli tasnif javobini bo‘sh qaytardi.' };
+    }
+    const parsed = JSON.parse(raw) as {
+      category?: string;
+      confidencePercent?: number;
+      reasoningUz?: string;
+    };
+
+    const validCats: WastePhotoCategory[] = [
+      'Maishiy',
+      'Qurilish',
+      'YirikGabarit',
+      'QaytaIshlanadigan',
+      'NomalumTekshiruv',
+    ];
+    const category: WastePhotoCategory = validCats.includes(parsed.category as WastePhotoCategory)
+      ? (parsed.category as WastePhotoCategory)
+      : 'NomalumTekshiruv';
+
+    const confidencePercent = Math.max(
+      1,
+      Math.min(99, Math.round(Number(parsed.confidencePercent ?? 65)))
+    );
+
+    const recommendedChannel =
+      category === 'Qurilish' || category === 'YirikGabarit'
+        ? 'MaxsusBuyurtma'
+        : category === 'NomalumTekshiruv'
+          ? 'QoldaTekshiruv'
+          : 'MaishiySorov';
+
+    return {
+      ok: true,
+      result: {
+        category,
+        categoryLabelUz: WASTE_PHOTO_LABELS[category],
+        confidencePercent,
+        reasoningUz:
+          parsed.reasoningUz?.trim() ||
+          'Tasvir asosida dastlabki toifa taklif qilindi. Yuborishdan oldin qo‘lda tekshiring.',
+        recommendedChannel,
+        weightDisclaimerUz: WEIGHT_DISCLAIMER_UZ,
+        provider: 'Gemini',
+      },
+    };
+  } catch (err) {
+    return { ok: false, errorMessage: formatGeminiError(err) };
+  }
+}
+
+// ============================================================================
+// UZBEK VOICE ASSISTANT — Audio Transcription (v1beta) + Structured Parsing
+// ============================================================================
+
+export interface VoiceParsedDraft {
+  transcriptUz: string;
+  intent: 'sorov' | 'maxsus' | 'shikoyat';
+  wasteType: 'Maishiy' | 'Qurilish' | 'YirikGabarit';
+  estimatedKg: number;
+  complaintCategory: string;
+  notesUz: string;
+  requiresConfirmation: true;
+  provider: 'Gemini' | 'Deterministik';
+  warningUz?: string | null;
+}
+
+function deterministicParseUzbekText(transcriptUz: string): VoiceParsedDraft {
+  const lower = transcriptUz.toLowerCase();
+  const isComplaint =
+    lower.includes('shikoyat') ||
+    lower.includes('kechik') ||
+    lower.includes('kelmadi') ||
+    lower.includes('olib ketmadi') ||
+    lower.includes('muammo') ||
+    lower.includes('noroz');
+  const isConstruction =
+    lower.includes('qurilish') ||
+    lower.includes('g‘isht') ||
+    lower.includes('gisht') ||
+    lower.includes('beton') ||
+    lower.includes('tamir') ||
+    lower.includes('ta’mir');
+  const isBulky =
+    lower.includes('mebel') ||
+    lower.includes('divan') ||
+    lower.includes('shkaf') ||
+    lower.includes('yirik') ||
+    lower.includes('muzlatkich') ||
+    lower.includes('eski texnika');
+
+  const kgMatch = lower.match(/(\d{1,5})\s*(kg|kilo)/);
+  const bagMatch = lower.match(/(\d{1,3})\s*(qop|paket)/);
+  let estimatedKg = 65;
+  if (kgMatch) {
+    estimatedKg = Math.max(10, Math.min(12000, Number(kgMatch[1])));
+  } else if (bagMatch) {
+    estimatedKg = Math.max(15, Math.min(1500, Number(bagMatch[1]) * 20));
+  } else if (isConstruction || isBulky) {
+    estimatedKg = 900;
+  }
+
+  return {
+    transcriptUz,
+    intent: isComplaint ? 'shikoyat' : isConstruction || isBulky ? 'maxsus' : 'sorov',
+    wasteType: isConstruction ? 'Qurilish' : isBulky ? 'YirikGabarit' : 'Maishiy',
+    estimatedKg,
+    complaintCategory: lower.includes('kechik') || lower.includes('kelmadi')
+      ? 'Grafikdan kechikish'
+      : 'Xizmat sifati',
+    notesUz: transcriptUz.trim().slice(0, 350),
+    requiresConfirmation: true,
+    provider: 'Deterministik',
+    warningUz: null,
+  };
+}
+
+export async function parseUzbekVoiceRequestWithGemini(params: {
+  transcriptText?: string;
+  audioBase64?: string;
+  audioMimeType?: string;
+}): Promise<{ ok: true; draft: VoiceParsedDraft } | { ok: false; errorMessage: string }> {
+  let transcriptUz = (params.transcriptText ?? '').trim();
+
+  // Step 1: If audio clip was uploaded/recorded, transcribe via gemini-3.5-transcribe on v1beta
+  if (params.audioBase64 && params.audioMimeType) {
+    const audioAi = getAudioClient();
+    if (!audioAi) {
+      return {
+        ok: false,
+        errorMessage:
+          'Audio yozuvni matnga o‘girish uchun serverda GEMINI_API_KEY talab qilinadi. Matnli kiritish variantidan foydalanishingiz mumkin.',
+      };
+    }
+    try {
+      const tr = await Promise.race([
+        audioAi.interactions.create({
+          model: 'gemini-3.5-transcribe',
+          store: false,
+          input: [
+            {
+              type: 'audio',
+              data: params.audioBase64,
+              mime_type: params.audioMimeType,
+            },
+            {
+              type: 'text',
+              text: 'Transcribe this Uzbek audio accurately in Uzbek Latin script.',
+            },
+          ],
+        }),
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error('TIMEOUT_503')), 15000)
+        ),
+      ]);
+      const out = (tr.output_text ?? '').trim();
+      if (!out) {
+        return {
+          ok: false,
+          errorMessage: 'Ovozli yozuvdan matn aniqlanmadi. Qayta urinib ko‘ring yoki matn bilan kiriting.',
+        };
+      }
+      transcriptUz = out;
+    } catch (err) {
+      return { ok: false, errorMessage: formatGeminiError(err) };
+    }
+  }
+
+  if (transcriptUz.length < 3) {
+    return { ok: false, errorMessage: 'Ovozli matn yoki audio yozuv kamida 3 ta belgidan iborat bo‘lishi kerak.' };
+  }
+
+  // Step 2: Structure Uzbek request via Gemini Interactions API
+  const ai = getClient();
+  if (!ai) {
+    const fallback = deterministicParseUzbekText(transcriptUz);
+    fallback.warningUz = 'GEMINI_API_KEY sozlanmagan — matn asosida qoidaviy tahlil bajarildi. Yuborishdan oldin tasdiqlang.';
+    return { ok: true, draft: fallback };
+  }
+
+  try {
+    const interaction = await Promise.race([
+      ai.interactions.create({
+        model: 'gemini-4-hydrogen',
+        store: false,
+        system_instruction:
+          'Siz OlibKet aholi ovozli yordamchisisiz. Foydalanuvchining o‘zbek tilidagi nutq matnini tekshiruv uchun tuzilgan JSON so‘rovga aylantiring. intent: "sorov" (oddiy maishiy chiqindi), "maxsus" (qurilish/mebel/yirik gabarit), yoki "shikoyat" (kechikish, kelmaslik, muammo). Barcha matnlar o‘zbek lotin alifbosida bo‘lsin.',
+        input: `Quyidagi murojaatni tuzilgan JSON ko‘rinishiga o‘tkazing: "${transcriptUz}"`,
+        generation_config: { thinking_level: 'low' },
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
+            properties: {
+              intent: { type: 'string', enum: ['sorov', 'maxsus', 'shikoyat'] },
+              wasteType: { type: 'string', enum: ['Maishiy', 'Qurilish', 'YirikGabarit'] },
+              estimatedKg: { type: 'integer' },
+              complaintCategory: { type: 'string' },
+              notesUz: { type: 'string' },
+            },
+            required: ['intent', 'wasteType', 'estimatedKg', 'complaintCategory', 'notesUz'],
+          },
+        },
+      }),
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error('TIMEOUT_503')), 12000)
+      ),
+    ]);
+
+    const raw = (interaction.output_text ?? '').trim();
+    const parsed = JSON.parse(raw) as Partial<VoiceParsedDraft>;
+    const intent =
+      parsed.intent === 'maxsus' || parsed.intent === 'shikoyat' ? parsed.intent : 'sorov';
+    const wasteType =
+      parsed.wasteType === 'Qurilish' || parsed.wasteType === 'YirikGabarit'
+        ? parsed.wasteType
+        : 'Maishiy';
+    const estimatedKg = Math.max(
+      10,
+      Math.min(12000, Math.round(Number(parsed.estimatedKg || (intent === 'maxsus' ? 900 : 65))))
+    );
+
+    return {
+      ok: true,
+      draft: {
+        transcriptUz,
+        intent,
+        wasteType,
+        estimatedKg,
+        complaintCategory: parsed.complaintCategory?.trim() || 'Grafikdan kechikish',
+        notesUz: parsed.notesUz?.trim() || transcriptUz,
+        requiresConfirmation: true,
+        provider: 'Gemini',
+        warningUz: null,
+      },
+    };
+  } catch (err) {
+    const fallback = deterministicParseUzbekText(transcriptUz);
+    fallback.warningUz = formatGeminiError(err);
+    return { ok: true, draft: fallback };
   }
 }

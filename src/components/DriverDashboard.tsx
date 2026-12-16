@@ -1,16 +1,29 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertOctagon,
   CheckCircle2,
+  CloudOff,
   Download,
   Flag,
+  MapPin,
   Play,
+  QrCode,
+  RefreshCw,
   Truck,
+  Wifi,
+  WifiOff,
   XCircle,
 } from 'lucide-react';
 import type { AppState } from '../shared/types';
 import { recommendAlternativeVehicles } from '../shared/planner';
 import { api, type StateEnvelope } from '../lib/api';
+import {
+  createIdempotencyKey,
+  enqueueOfflineAction,
+  listOfflineActions,
+  removeOfflineActions,
+  type OfflineDriverAction,
+} from '../lib/offlineQueue';
 import {
   DRIVER_AVAIL_LABELS,
   ROUTE_STATUS_LABELS,
@@ -29,14 +42,49 @@ interface DriverDashboardProps {
 }
 
 export function DriverDashboard({ state, onSync, onError }: DriverDashboardProps) {
-  const [selectedDriverId, setSelectedDriverId] = useState<string>(
-    state.drivers[0]?.id ?? ''
-  );
+  const [selectedDriverId, setSelectedDriverId] = useState<string>(state.drivers[0]?.id ?? '');
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [actualWeights, setActualWeights] = useState<Record<string, number>>({});
-  const [unloadFacility, setUnloadFacility] = useState('Toshkent Maxsustrans markaziy poligoni');
+  const [unloadFacility, setUnloadFacility] = useState(
+    state.disposalFacilities?.[0]?.name ?? 'Toshkent Maxsustrans markaziy poligoni'
+  );
   const [breakdownModalRouteId, setBreakdownModalRouteId] = useState<string | null>(null);
   const [breakdownReason, setBreakdownReason] = useState('Gidravlik press bosimi pasaydi');
+
+  // Real Permission-based GPS state (never fabricated)
+  const [gpsWatching, setGpsWatching] = useState(false);
+  const [gpsStatusMessage, setGpsStatusMessage] = useState<string | null>(null);
+  const watchIdRef = useRef<number | null>(null);
+
+  // Offline Driver Mode (IndexedDB) state
+  const [browserOnline, setBrowserOnline] = useState<boolean>(
+    typeof navigator !== 'undefined' ? navigator.onLine : true
+  );
+  const [offlineWorkMode, setOfflineWorkMode] = useState<boolean>(false);
+  const [offlineQueue, setOfflineQueue] = useState<OfflineDriverAction[]>([]);
+  const [syncingOffline, setSyncingOffline] = useState(false);
+  const [lastSyncSummary, setLastSyncSummary] = useState<string | null>(null);
+
+  // Household QR scan inline panel
+  const [qrStopId, setQrStopId] = useState<string | null>(null);
+  const [qrInputToken, setQrInputToken] = useState<string>('');
+
+  const isEffectivelyOffline = !browserOnline || offlineWorkMode;
+
+  useEffect(() => {
+    void listOfflineActions().then(setOfflineQueue);
+    const onOnline = () => setBrowserOnline(true);
+    const onOffline = () => setBrowserOnline(false);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+      if (watchIdRef.current !== null && typeof navigator !== 'undefined' && navigator.geolocation) {
+        navigator.geolocation.clearWatch(watchIdRef.current);
+      }
+    };
+  }, []);
 
   const driver = useMemo(
     () => state.drivers.find((d) => d.id === selectedDriverId) ?? state.drivers[0],
@@ -67,6 +115,7 @@ export function DriverDashboard({ state, onSync, onError }: DriverDashboardProps
     (r) => r.status === 'Tasdiqlangan' || r.status === 'Jarayonda' || r.status === 'Buzilgan'
   );
   const completedRoutes = driverRoutes.filter((r) => r.status === 'Yakunlangan');
+  const currentInProgressRoute = activeRoutes.find((r) => r.status === 'Jarayonda') ?? null;
 
   const assignedSpecialOrders = useMemo(
     () =>
@@ -77,6 +126,8 @@ export function DriverDashboard({ state, onSync, onError }: DriverDashboardProps
       ),
     [state.specialOrders, vehicle?.id, driver?.id]
   );
+
+  const telemetry = driver ? state.driverTelemetry?.[driver.id] : undefined;
 
   const runAction = async (
     key: string,
@@ -91,6 +142,225 @@ export function DriverDashboard({ state, onSync, onError }: DriverDashboardProps
       onError(err instanceof Error ? err.message : 'Amalni bajarishda xatolik');
     } finally {
       setBusyAction(null);
+    }
+  };
+
+  // Start real browser geolocation (permission-based, never simulated)
+  const handleStartGpsShift = () => {
+    if (!driver) return;
+    if (typeof navigator === 'undefined' || !navigator.geolocation) {
+      setGpsStatusMessage('Ushbu qurilma yoki brauzer Geolocation API ni qo‘llab-quvvatlamaydi.');
+      return;
+    }
+    setGpsStatusMessage('Qurilmadan haqiqiy GPS ruxsati so‘ralmoqda...');
+    const sendPosition = async (pos: GeolocationPosition) => {
+      try {
+        const speedKmh =
+          typeof pos.coords.speed === 'number' && Number.isFinite(pos.coords.speed)
+            ? Number((pos.coords.speed * 3.6).toFixed(1))
+            : null;
+        const env = await api.sendDriverGps({
+          driverId: driver.id,
+          vehicleId: vehicle?.id ?? null,
+          routeId: currentInProgressRoute?.id ?? null,
+          lat: pos.coords.latitude,
+          lng: pos.coords.longitude,
+          accuracyMeters: Math.round(pos.coords.accuracy),
+          speedKmh,
+          shiftActive: true,
+        });
+        setGpsWatching(true);
+        setGpsStatusMessage(
+          `Haqiqiy GPS qayd etildi (±${Math.round(pos.coords.accuracy)} m)${
+            env.arrivalNotificationsSent > 0
+              ? ` · ${env.arrivalNotificationsSent} ta xonadonga yaqinlashish xabari yuborildi`
+              : ''
+          }`
+        );
+        onSync(env);
+      } catch (err) {
+        setGpsStatusMessage(
+          err instanceof Error ? err.message : 'GPS ma’lumotini serverga yuborishda xatolik.'
+        );
+      }
+    };
+
+    const onGeoError = (err: GeolocationPositionError) => {
+      setGpsWatching(false);
+      if (err.code === err.PERMISSION_DENIED) {
+        setGpsStatusMessage(
+          'GPS ruxsati rad etildi. Haqiqiy joylashuv olinmadi — sun’iy koordinatalar ishlatilmaydi.'
+        );
+      } else if (err.code === err.POSITION_UNAVAILABLE) {
+        setGpsStatusMessage('GPS signali mavjud emas. Ochiq osmon ostida qayta urinib ko‘ring.');
+      } else {
+        setGpsStatusMessage('GPS signalini kutish vaqti tugadi.');
+      }
+    };
+
+    watchIdRef.current = navigator.geolocation.watchPosition(
+      (pos) => {
+        void sendPosition(pos);
+      },
+      onGeoError,
+      { enableHighAccuracy: true, maximumAge: 15000, timeout: 12000 }
+    );
+  };
+
+  const handleStopGpsShift = async () => {
+    if (watchIdRef.current !== null && typeof navigator !== 'undefined' && navigator.geolocation) {
+      navigator.geolocation.clearWatch(watchIdRef.current);
+      watchIdRef.current = null;
+    }
+    setGpsWatching(false);
+    setGpsStatusMessage('GPS smena kuzatuvi to‘xtatildi.');
+    if (driver) {
+      try {
+        const env = await api.stopDriverGps(driver.id);
+        onSync(env);
+      } catch {
+        // Ignore stop errors offline
+      }
+    }
+  };
+
+  // Stop actions with durable IndexedDB offline queue fallback
+  const handleStopCollect = async (
+    routeId: string,
+    routeCode: string,
+    stopId: string,
+    stopLabel: string,
+    actualKg: number
+  ) => {
+    if (isEffectivelyOffline) {
+      const next = await enqueueOfflineAction({
+        idempotencyKey: createIdempotencyKey('collect', stopId),
+        action: 'collect',
+        routeId,
+        routeCode,
+        stopId,
+        stopLabel,
+        createdAt: new Date().toISOString(),
+        payload: { actualKg },
+      });
+      setOfflineQueue(next);
+      setLastSyncSummary(
+        `"${stopLabel}" (${actualKg} kg) qurilma IndexedDB oflayn navbatiga qo‘shildi (hali serverda saqlanmagan).`
+      );
+      return;
+    }
+
+    await runAction(
+      `col-${stopId}`,
+      () => api.collectStop(routeId, stopId, actualKg),
+      `${stopLabel} — ${actualKg} kg chiqindi olindi.`
+    );
+  };
+
+  const handleStopNoWaste = async (
+    routeId: string,
+    routeCode: string,
+    stopId: string,
+    stopLabel: string
+  ) => {
+    const reason = 'Darvoza oldida chiqindi chiqarilmagan';
+    if (isEffectivelyOffline) {
+      const next = await enqueueOfflineAction({
+        idempotencyKey: createIdempotencyKey('no-waste', stopId),
+        action: 'no-waste',
+        routeId,
+        routeCode,
+        stopId,
+        stopLabel,
+        createdAt: new Date().toISOString(),
+        payload: { reason },
+      });
+      setOfflineQueue(next);
+      setLastSyncSummary(
+        `"${stopLabel}" (chiqindi yo‘q) qurilma IndexedDB oflayn navbatiga qo‘shildi (hali serverda saqlanmagan).`
+      );
+      return;
+    }
+
+    await runAction(
+      `no-${stopId}`,
+      () => api.markNoWaste(routeId, stopId, reason),
+      `${stopLabel} bo‘yicha "Chiqindi yo‘q" qayd etildi (qonuniy muddat tiklanmadi).`
+    );
+  };
+
+  const handleQrScanSubmit = async (
+    routeId: string,
+    routeCode: string,
+    stopId: string,
+    stopLabel: string
+  ) => {
+    const token = qrInputToken.trim();
+    if (!token) {
+      onError('Xonadon QR kod qiymatini kiriting.');
+      return;
+    }
+    if (isEffectivelyOffline) {
+      const next = await enqueueOfflineAction({
+        idempotencyKey: createIdempotencyKey('qr-scan', stopId),
+        action: 'qr-scan',
+        routeId,
+        routeCode,
+        stopId,
+        stopLabel,
+        createdAt: new Date().toISOString(),
+        payload: { qrToken: token },
+      });
+      setOfflineQueue(next);
+      setQrStopId(null);
+      setQrInputToken('');
+      setLastSyncSummary(
+        `${stopLabel} QR skaneri qurilma IndexedDB navbatiga qo‘shildi (serverga hali yuborilmagan).`
+      );
+      return;
+    }
+
+    await runAction(
+      `qr-${stopId}`,
+      () => api.scanHouseholdQr(routeId, stopId, token),
+      `${stopLabel} QR identifikatori tasdiqlandi.`
+    );
+    setQrStopId(null);
+    setQrInputToken('');
+  };
+
+  const handleSyncOfflineQueue = async () => {
+    if (offlineQueue.length === 0) return;
+    setSyncingOffline(true);
+    try {
+      const res = await api.syncOfflineDriverActions(
+        offlineQueue.map((item) => ({
+          idempotencyKey: item.idempotencyKey,
+          action: item.action,
+          routeId: item.routeId,
+          stopId: item.stopId,
+          createdAt: item.createdAt,
+          payload: item.payload,
+        }))
+      );
+      const clearKeys = res.results
+        .filter((r) => r.status === 'applied' || r.status === 'duplicate')
+        .map((r) => r.idempotencyKey);
+      const remaining = await removeOfflineActions(clearKeys);
+      setOfflineQueue(remaining);
+
+      const appliedCount = res.results.filter((r) => r.status === 'applied').length;
+      const dupCount = res.results.filter((r) => r.status === 'duplicate').length;
+      const conflictItems = res.results.filter((r) => r.status === 'conflict');
+      const summary = `Sinxronlash yakunlandi: ${appliedCount} ta saqlandi, ${dupCount} ta takroriy o‘tkazib yuborildi, ${conflictItems.length} ta ziddiyat.${
+        conflictItems.length > 0 ? ` Sabab: ${conflictItems[0].messageUz}` : ''
+      }`;
+      setLastSyncSummary(summary);
+      onSync(res, summary);
+    } catch (err) {
+      onError(err instanceof Error ? err.message : 'Oflayn navbatni sinxronlashda xatolik');
+    } finally {
+      setSyncingOffline(false);
     }
   };
 
@@ -133,7 +403,9 @@ export function DriverDashboard({ state, onSync, onError }: DriverDashboardProps
             className="h-10 w-full sm:w-auto max-w-full px-3 text-sm bg-white border border-[#C9DDD0] rounded-lg"
           >
             {state.drivers.map((d) => {
-              const v = state.vehicles.find((vv) => vv.driverId === d.id || vv.id === d.assignedVehicleId);
+              const v = state.vehicles.find(
+                (vv) => vv.driverId === d.id || vv.id === d.assignedVehicleId
+              );
               return (
                 <option key={d.id} value={d.id}>
                   {d.fullName} — {v?.plateNumber ?? 'Texnikasiz'} ({v?.type ?? ''})
@@ -142,6 +414,145 @@ export function DriverDashboard({ state, onSync, onError }: DriverDashboardProps
             })}
           </select>
         </div>
+      </div>
+
+      {/* Real GPS & Offline Driver Mode Bar */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        {/* Real Permission-Based GPS Card */}
+        <section className="bg-white border border-[#DCE7E0] rounded-xl p-5 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <MapPin className="w-4 h-4 text-[#15803D]" aria-hidden="true" />
+              <h2 className="font-display text-sm font-bold text-[#0F1F17]">
+                Haqiqiy GPS smena kuzatuvi
+              </h2>
+            </div>
+            {!gpsWatching ? (
+              <button
+                type="button"
+                onClick={handleStartGpsShift}
+                className="px-3 py-1.5 text-xs font-semibold text-white bg-[#15803D] hover:bg-[#166534] rounded-lg cursor-pointer whitespace-nowrap"
+              >
+                GPS smenani yoqish
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => void handleStopGpsShift()}
+                className="px-3 py-1.5 text-xs font-semibold text-red-700 bg-red-50 border border-red-200 rounded-lg cursor-pointer whitespace-nowrap"
+              >
+                GPS ni to‘xtatish
+              </button>
+            )}
+          </div>
+
+          {telemetry && telemetry.shiftActive ? (
+            <div className="text-xs text-[#374B40] space-y-1">
+              <p className="font-mono tabular-nums">
+                Koordinata: <strong>{telemetry.lat}, {telemetry.lng}</strong> · Aniqlik: ±
+                {telemetry.accuracyMeters} m · Manba: Haqiqiy GPS
+              </p>
+              <p className="text-[#526B5D] tabular-nums">
+                Yangilangan: {formatDateTime(telemetry.timestamp)}
+                {telemetry.etaMinutes !== null
+                  ? ` · Keyingi nuqtaga ETA: ~${telemetry.etaMinutes} daq (${
+                      telemetry.etaSource === 'YO_L_MARSHRUTI'
+                        ? 'Yo‘l marshruti'
+                        : 'To‘g‘ri chiziq taxmini'
+                    })`
+                  : ' · ETA: Yo‘l marshruti sozlanmagan'}
+              </p>
+            </div>
+          ) : (
+            <p className="text-xs text-[#526B5D]">
+              Haqiqiy GPS faol emas. Ruxsat berilganidan so‘ng faqat qurilmaning haqiqiy
+              koordinatalari va aniqligi yuboriladi — simulyatsiya qilingan GPS ko‘rsatilmaydi.
+            </p>
+          )}
+          {gpsStatusMessage && (
+            <p className="text-[11px] font-medium text-[#14532D]">{gpsStatusMessage}</p>
+          )}
+        </section>
+
+        {/* Durable IndexedDB Offline Mode Card */}
+        <section className="bg-white border border-[#DCE7E0] rounded-xl p-5 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              {isEffectivelyOffline ? (
+                <WifiOff className="w-4 h-4 text-amber-700" aria-hidden="true" />
+              ) : (
+                <Wifi className="w-4 h-4 text-[#15803D]" aria-hidden="true" />
+              )}
+              <h2 className="font-display text-sm font-bold text-[#0F1F17]">
+                Oflayn haydovchi rejimi (IndexedDB)
+              </h2>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setOfflineWorkMode((v) => !v)}
+                className={`px-3 py-1.5 text-xs font-semibold rounded-lg border cursor-pointer whitespace-nowrap ${
+                  offlineWorkMode
+                    ? 'bg-amber-50 text-amber-900 border-amber-300'
+                    : 'bg-[#F7FAF8] text-[#374B40] border-[#DCE7E0]'
+                }`}
+              >
+                {offlineWorkMode ? 'Oflayn rejim: YOQILGAN' : 'Oflayn rejimni sinash'}
+              </button>
+
+              {offlineQueue.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => void handleSyncOfflineQueue()}
+                  disabled={syncingOffline || !browserOnline}
+                  className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-white bg-[#15803D] hover:bg-[#166534] rounded-lg cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>
+                    {syncingOffline ? 'Sinxronlanmoqda...' : `Sinxronlash (${offlineQueue.length})`}
+                  </span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          {offlineQueue.length > 0 ? (
+            <div className="p-2.5 bg-amber-50 border border-amber-200 rounded-lg space-y-1.5">
+              <p className="text-xs font-semibold text-amber-950 flex items-center gap-1.5">
+                <CloudOff className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                <span>
+                  Sinxronlanmagan ({offlineQueue.length} ta) — faqat qurilma xotirasida, serverga
+                  hali saqlanmagan
+                </span>
+              </p>
+              <div className="max-h-24 overflow-y-auto divide-y divide-amber-200/70">
+                {offlineQueue.map((item) => (
+                  <div
+                    key={item.idempotencyKey}
+                    className="py-1 text-[11px] text-amber-900 flex items-center justify-between gap-2"
+                  >
+                    <span className="truncate">
+                      {item.stopLabel} · {item.action}
+                    </span>
+                    <span className="font-mono text-[10px] shrink-0">
+                      {item.idempotencyKey.slice(0, 18)}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          ) : (
+            <p className="text-xs text-[#526B5D]">
+              Aloqa holati: <strong>{isEffectivelyOffline ? 'Oflayn (lokal navbat)' : 'Onlayn'}</strong>{' '}
+              · Sinxronlanmagan amallar: 0 ta. Aloqa uzilganda amallar IndexedDB da saqlanadi.
+            </p>
+          )}
+
+          {lastSyncSummary && (
+            <p className="text-[11px] font-medium text-[#14532D]">{lastSyncSummary}</p>
+          )}
+        </section>
       </div>
 
       {/* Vehicle Capacity & Operational Controls */}
@@ -155,8 +566,10 @@ export function DriverDashboard({ state, onSync, onError }: DriverDashboardProps
               </h2>
             </div>
             <p className="text-xs text-[#42584C]">
-              Bo‘sh sig‘im: <strong className="font-mono tabular-nums">{formatKg(remainingCapKg)}</strong> ·
-              Jami poligonga tushirilgan: <strong className="font-mono tabular-nums">{formatKg(vehicle.totalUnloadedKg)}</strong>
+              Bo‘sh sig‘im:{' '}
+              <strong className="font-mono tabular-nums">{formatKg(remainingCapKg)}</strong> · Jami
+              poligonga tushirilgan:{' '}
+              <strong className="font-mono tabular-nums">{formatKg(vehicle.totalUnloadedKg)}</strong>
             </p>
           </div>
 
@@ -181,7 +594,8 @@ export function DriverDashboard({ state, onSync, onError }: DriverDashboardProps
               onClick={() =>
                 void runAction(
                   'unload',
-                  () => api.unloadVehicle(vehicle.id, vehicle.currentLoadKg || undefined, unloadFacility),
+                  () =>
+                    api.unloadVehicle(vehicle.id, vehicle.currentLoadKg || undefined, unloadFacility),
                   `${vehicle.plateNumber} yukni "${unloadFacility}" punktiga tushirdi. Bort sig‘imi 0 kg ga tiklandi.`
                 )
               }
@@ -228,11 +642,11 @@ export function DriverDashboard({ state, onSync, onError }: DriverDashboardProps
             onChange={(e) => setUnloadFacility(e.target.value)}
             className="h-8 max-w-full px-2.5 text-xs bg-[#F7FAF8] border border-[#C9DDD0] rounded-lg"
           >
-            <option value="Toshkent Maxsustrans markaziy poligoni">
-              Toshkent Maxsustrans markaziy poligoni
-            </option>
-            <option value="Yunusobod qayta yuklash punkti">Yunusobod qayta yuklash punkti</option>
-            <option value="Chilonzor saralash stansiyasi">Chilonzor saralash stansiyasi</option>
+            {(state.disposalFacilities ?? []).map((f) => (
+              <option key={f.id} value={f.name}>
+                {f.name} ({f.licenseCode})
+              </option>
+            ))}
           </select>
         </div>
       </section>
@@ -260,7 +674,9 @@ export function DriverDashboard({ state, onSync, onError }: DriverDashboardProps
                 route.stops.length > 0 ? Math.round((doneTotal / route.stops.length) * 100) : 0;
 
               const altRecommendations =
-                route.status === 'Buzilgan' && route.breakdownInfo && !route.breakdownInfo.reassignedRouteId
+                route.status === 'Buzilgan' &&
+                route.breakdownInfo &&
+                !route.breakdownInfo.reassignedRouteId
                   ? recommendAlternativeVehicles(
                       state,
                       route.vehicleId,
@@ -356,8 +772,8 @@ export function DriverDashboard({ state, onSync, onError }: DriverDashboardProps
                   {breakdownModalRouteId === route.id && (
                     <div className="p-4 bg-red-50 border border-red-200 rounded-lg space-y-3">
                       <p className="text-xs font-semibold text-red-900">
-                        Texnik nosozlikni qayd etish — bajarilgan yig‘imlar saqlanadi, qolgan xonadonlar asl
-                        muddatlari bilan zaxira texnikaga tavsiya etiladi.
+                        Texnik nosozlikni qayd etish — bajarilgan yig‘imlar saqlanadi, qolgan
+                        xonadonlar asl muddatlari bilan zaxira texnikaga tavsiya etiladi.
                       </p>
                       <div className="flex flex-wrap items-center gap-2">
                         <input
@@ -392,29 +808,17 @@ export function DriverDashboard({ state, onSync, onError }: DriverDashboardProps
                         Nosozlik hisoboti: {route.breakdownInfo.reason}
                       </p>
                       <p className="text-xs text-amber-900">
-                        Saqlangan yig‘imlar: <strong>{route.breakdownInfo.preservedStopCount} ta</strong> ·
-                        Qolgan xonadonlar: <strong>{route.breakdownInfo.remainingStopCount} ta</strong> (
+                        Saqlangan yig‘imlar:{' '}
+                        <strong>{route.breakdownInfo.preservedStopCount} ta</strong> · Qolgan
+                        xonadonlar: <strong>{route.breakdownInfo.remainingStopCount} ta</strong> (
                         <span className="font-mono tabular-nums">
                           {formatKg(route.breakdownInfo.remainingWeightKg)}
                         </span>
                         ) — asl majburiy muddatlar saqlandi.
-                        {(route.breakdownInfo.affectedHouseholdsNotifiedCount ?? 0) > 0
-                          ? ` ${route.breakdownInfo.affectedHouseholdsNotifiedCount} ta xonadonga xabar yuborildi.`
-                          : ''}
                       </p>
                       {route.breakdownInfo.reassignedRouteId ? (
                         <p className="text-xs font-semibold text-emerald-800">
                           Qolgan xonadonlar zaxira mashinaga muvaffaqiyatli o‘tkazilgan.
-                        </p>
-                      ) : (route.breakdownInfo.proposedRecoveryRouteIds?.length ?? 0) > 0 ? (
-                        <p className="text-xs font-semibold text-[#14532D]">
-                          {route.breakdownInfo.proposedRecoveryRouteIds?.length} ta ko‘p reysli tiklash taklifi
-                          AI dispetcherga yuborildi — dispetcher tasdig‘idan so‘ng zaxira haydovchiga tushadi.
-                        </p>
-                      ) : (route.breakdownInfo.placedInUrgentQueueCount ?? 0) > 0 ? (
-                        <p className="text-xs font-semibold text-red-800">
-                          Bo‘sh zaxira texnika topilmagani sababli {route.breakdownInfo.placedInUrgentQueueCount} ta
-                          nuqta Shoshilinch navbatga joylashtirildi (yakunlangan deb belgilanmadi).
                         </p>
                       ) : altRecommendations.length > 0 ? (
                         <div className="space-y-2 pt-1">
@@ -470,14 +874,75 @@ export function DriverDashboard({ state, onSync, onError }: DriverDashboardProps
                       <tbody className="divide-y divide-[#E7F0EA]">
                         {route.stops.slice(0, 25).map((stop, idx) => {
                           const inputKg = actualWeights[stop.id] ?? stop.estimatedKg;
+                          const stopHousehold =
+                            stop.kind === 'xonadon'
+                              ? state.households.find((h) => h.id === stop.targetId)
+                              : undefined;
+                          const hasQueuedOffline = offlineQueue.some(
+                            (q) => q.stopId === stop.id && q.routeId === route.id
+                          );
+
                           return (
                             <tr key={stop.id} className="hover:bg-[#FAFCFB]">
                               <td className="py-2.5 px-3 font-mono text-[#526B5D]">{idx + 1}</td>
                               <td className="py-2.5 px-3">
                                 <div className="font-semibold text-[#0F1F17]">{stop.label}</div>
                                 <div className="text-[11px] text-[#526B5D]">
-                                  {stop.notes ?? (stop.kind === 'biznes' ? 'Biznes shartnoma' : 'Xonadon')}
+                                  {stop.notes ??
+                                    (stop.kind === 'biznes' ? 'Biznes shartnoma' : 'Xonadon')}
+                                  {stop.qrScannedAt ? (
+                                    <span className="text-emerald-700 font-semibold">
+                                      {' '}
+                                      · QR tasdiqlangan ({formatDateTime(stop.qrScannedAt)})
+                                    </span>
+                                  ) : null}
+                                  {hasQueuedOffline ? (
+                                    <span className="text-amber-700 font-semibold">
+                                      {' '}
+                                      · Oflayn navbatda (sinxronlanmagan)
+                                    </span>
+                                  ) : null}
                                 </div>
+                                {qrStopId === stop.id && stopHousehold && (
+                                  <div className="mt-2 flex flex-wrap items-center gap-1.5 p-2 bg-[#F7FAF8] border border-[#C9DDD0] rounded-lg">
+                                    <input
+                                      type="text"
+                                      value={qrInputToken}
+                                      onChange={(e) => setQrInputToken(e.target.value)}
+                                      placeholder={stopHousehold.qrToken}
+                                      aria-label="Xonadon QR tokeni"
+                                      className="h-7 px-2 text-xs font-mono bg-white border border-[#C9DDD0] rounded w-44"
+                                    />
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        void handleQrScanSubmit(
+                                          route.id,
+                                          route.code,
+                                          stop.id,
+                                          stop.label
+                                        )
+                                      }
+                                      className="h-7 px-2.5 text-[11px] font-semibold text-white bg-[#15803D] rounded cursor-pointer"
+                                    >
+                                      Tasdiqlash
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setQrInputToken(stopHousehold.qrToken)}
+                                      className="h-7 px-2 text-[11px] font-medium text-[#14532D] bg-[#ECFDF3] rounded cursor-pointer"
+                                    >
+                                      Namuna QR
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setQrStopId(null)}
+                                      className="h-7 px-2 text-[11px] text-[#526B5D] cursor-pointer"
+                                    >
+                                      Yopish
+                                    </button>
+                                  </div>
+                                )}
                               </td>
                               <td className="py-2.5 px-3 font-mono tabular-nums text-[#42584C] whitespace-nowrap">
                                 {formatDateTime(stop.mandatoryDeadline)}
@@ -512,13 +977,28 @@ export function DriverDashboard({ state, onSync, onError }: DriverDashboardProps
                               <td className="py-2.5 px-3 text-right whitespace-nowrap">
                                 {stop.status === 'Kutilmoqda' && route.status === 'Jarayonda' ? (
                                   <div className="inline-flex items-center gap-1.5">
+                                    {stop.kind === 'xonadon' && !stop.qrScannedAt && (
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setQrStopId(qrStopId === stop.id ? null : stop.id);
+                                          setQrInputToken('');
+                                        }}
+                                        className="inline-flex items-center gap-1 px-2 py-1.5 text-xs font-semibold text-[#14532D] bg-[#ECFDF3] hover:bg-[#DCFCE7] border border-[#BBF7D0] rounded-md cursor-pointer"
+                                      >
+                                        <QrCode className="w-3.5 h-3.5" aria-hidden="true" />
+                                        <span>QR</span>
+                                      </button>
+                                    )}
                                     <button
                                       type="button"
                                       onClick={() =>
-                                        void runAction(
-                                          `col-${stop.id}`,
-                                          () => api.collectStop(route.id, stop.id, inputKg),
-                                          `${stop.label} — ${inputKg} kg chiqindi olindi.`
+                                        void handleStopCollect(
+                                          route.id,
+                                          route.code,
+                                          stop.id,
+                                          stop.label,
+                                          inputKg
                                         )
                                       }
                                       disabled={busyAction === `col-${stop.id}`}
@@ -530,15 +1010,11 @@ export function DriverDashboard({ state, onSync, onError }: DriverDashboardProps
                                     <button
                                       type="button"
                                       onClick={() =>
-                                        void runAction(
-                                          `no-${stop.id}`,
-                                          () =>
-                                            api.markNoWaste(
-                                              route.id,
-                                              stop.id,
-                                              'Darvoza oldida chiqindi chiqarilmagan'
-                                            ),
-                                          `${stop.label} bo‘yicha "Chiqindi yo‘q" qayd etildi.`
+                                        void handleStopNoWaste(
+                                          route.id,
+                                          route.code,
+                                          stop.id,
+                                          stop.label
                                         )
                                       }
                                       disabled={busyAction === `no-${stop.id}`}
@@ -550,7 +1026,9 @@ export function DriverDashboard({ state, onSync, onError }: DriverDashboardProps
                                   </div>
                                 ) : (
                                   <span className="text-[11px] text-[#526B5D]">
-                                    {stop.completedAt ? formatDateTime(stop.completedAt) : 'Reys boshlanishini kuting'}
+                                    {stop.completedAt
+                                      ? formatDateTime(stop.completedAt)
+                                      : 'Reys boshlanishini kuting'}
                                   </span>
                                 )}
                               </td>
@@ -561,7 +1039,8 @@ export function DriverDashboard({ state, onSync, onError }: DriverDashboardProps
                     </table>
                     {route.stops.length > 25 && (
                       <p className="p-2.5 text-xs text-[#526B5D] bg-[#F7FAF8] border-t border-[#E7F0EA]">
-                        Dastlabki 25 ta ustuvor nuqta ko‘rsatilmoqda (reysda jami {route.stops.length} ta nuqta mavjud).
+                        Dastlabki 25 ta ustuvor nuqta ko‘rsatilmoqda (reysda jami{' '}
+                        {route.stops.length} ta nuqta mavjud).
                       </p>
                     )}
                   </div>
@@ -583,7 +1062,8 @@ export function DriverDashboard({ state, onSync, onError }: DriverDashboardProps
               <div key={o.id} className="py-3 flex flex-wrap items-center justify-between gap-3">
                 <div>
                   <p className="text-sm font-semibold text-[#0F1F17]">
-                    {o.requesterName} · {o.wasteType === 'Qurilish' ? 'Qurilish chiqindisi' : 'Yirik gabaritli'}
+                    {o.requesterName} ·{' '}
+                    {o.wasteType === 'Qurilish' ? 'Qurilish chiqindisi' : 'Yirik gabaritli'}
                   </p>
                   <p className="text-xs text-[#42584C]">
                     {o.address} · {formatKg(o.estimatedKg)} · {SPECIAL_STATUS_LABELS[o.status]}
@@ -617,7 +1097,10 @@ export function DriverDashboard({ state, onSync, onError }: DriverDashboardProps
           </h2>
           <div className="divide-y divide-[#E7F0EA]">
             {completedRoutes.map((r) => (
-              <div key={r.id} className="py-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div
+                key={r.id}
+                className="py-3 flex flex-wrap items-center justify-between gap-2 text-xs"
+              >
                 <div>
                   <span className="font-mono font-semibold text-[#14532D]">{r.code}</span> ·{' '}
                   <span className="font-medium text-[#0F1F17]">{r.title}</span>

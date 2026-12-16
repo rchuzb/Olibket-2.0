@@ -308,4 +308,243 @@ export const api = {
       method: 'PATCH',
       body: { status, resolutionNote },
     }),
+
+  // OlibKet 3.0 — Legal Compliance Engine
+  updateComplianceConfig: (payload: {
+    maxDaysByCategory?: Partial<Record<import('../shared/types').ServicePointCategory, number>>;
+    alertBeforeHours?: number;
+  }) => requestJson<StateEnvelope>('/api/compliance/config', { method: 'PATCH', body: payload }),
+
+  updateHouseholdCompliance: (
+    householdId: string,
+    payload: {
+      serviceCategory?: import('../shared/types').ServicePointCategory;
+      localScheduleIntervalDays?: number | null;
+    }
+  ) =>
+    requestJson<StateEnvelope>(`/api/compliance/households/${encodeURIComponent(householdId)}`, {
+      method: 'PATCH',
+      body: payload,
+    }),
+
+  // OlibKet 3.0 — Real GPS & Arrival Notifications
+  sendDriverGps: (payload: {
+    driverId: string;
+    vehicleId?: string | null;
+    routeId?: string | null;
+    lat: number;
+    lng: number;
+    accuracyMeters: number;
+    speedKmh?: number | null;
+    shiftActive?: boolean;
+  }) =>
+    requestJson<
+      StateEnvelope & {
+        telemetry: import('../shared/types').DriverGpsTelemetry;
+        arrivalNotificationsSent: number;
+        routingProviderConfigured: boolean;
+      }
+    >('/api/driver/gps', { method: 'POST', body: payload }),
+
+  stopDriverGps: (driverId: string) =>
+    requestJson<StateEnvelope>('/api/driver/gps/stop', { method: 'POST', body: { driverId } }),
+
+  // OlibKet 3.0 — AI Waste Image Classification & Uzbek Voice Assistant
+  classifyWastePhoto: (payload: { imageBase64: string; mimeType: string }) =>
+    requestJson<{ classification: import('../shared/types').WasteClassificationResult }>(
+      '/api/ai/classify-waste',
+      { method: 'POST', body: payload }
+    ),
+
+  parseVoiceRequest: (payload: {
+    transcriptText?: string;
+    audioBase64?: string;
+    audioMimeType?: string;
+  }) =>
+    requestJson<{
+      draft: {
+        transcriptUz: string;
+        intent: 'sorov' | 'maxsus' | 'shikoyat' | 'noma_lum';
+        wasteType: 'Maishiy' | 'Qurilish' | 'YirikGabarit';
+        estimatedKg: number;
+        complaintCategory: string;
+        notesUz: string;
+        requiresConfirmation: true;
+        provider: 'Gemini' | 'Deterministik';
+        warningUz?: string;
+      };
+    }>('/api/ai/voice-parse', { method: 'POST', body: payload }),
+
+  // OlibKet 3.0 — Household QR Identification
+  scanHouseholdQr: (routeId: string, stopId: string, qrToken: string) =>
+    requestJson<StateEnvelope>(
+      `/api/driver/routes/${encodeURIComponent(routeId)}/stops/${encodeURIComponent(stopId)}/qr-scan`,
+      { method: 'POST', body: { qrToken } }
+    ),
+
+  // OlibKet 3.0 — Offline Driver Mode Sync
+  syncOfflineDriverActions: (
+    actions: Array<{
+      idempotencyKey: string;
+      action: 'collect' | 'no-waste' | 'qr-scan';
+      routeId: string;
+      stopId: string;
+      createdAt: string;
+      payload?: Record<string, unknown>;
+    }>
+  ) =>
+    requestJson<
+      StateEnvelope & {
+        results: Array<{
+          idempotencyKey: string;
+          status: 'applied' | 'duplicate' | 'conflict';
+          messageUz: string;
+        }>;
+      }
+    >('/api/driver/offline-sync', { method: 'POST', body: { actions } }),
+
+  // OlibKet 3.0 — Fleet Maintenance
+  addMaintenanceRecord: (payload: {
+    vehicleId: string;
+    type: import('../shared/types').MaintenanceRecordType;
+    description: string;
+    costUzs: number;
+    mileageAtServiceKm?: number;
+    workingHoursAtService?: number;
+    performedBy?: string;
+    setUnderMaintenance?: boolean;
+    completed?: boolean;
+  }) => requestJson<StateEnvelope>('/api/maintenance/records', { method: 'POST', body: payload }),
+
+  updateVehicleMaintenance: (
+    vehicleId: string,
+    payload: {
+      mileageKm?: number;
+      workingHours?: number;
+      nextInspectionDueDate?: string;
+      nextServiceMileageKm?: number;
+      maintenanceIntervalKm?: number;
+      maintenanceIntervalHours?: number;
+      status?: import('../shared/types').VehicleStatus;
+    }
+  ) =>
+    requestJson<StateEnvelope>(`/api/maintenance/vehicles/${encodeURIComponent(vehicleId)}`, {
+      method: 'PATCH',
+      body: payload,
+    }),
+
+  // OlibKet 3.0 — Landfill & Weighbridge
+  addDisposalFacility: (payload: {
+    name: string;
+    district: string;
+    licenseCode: string;
+    weighbridgeModel: string;
+    dailyCapacityTons: number;
+  }) => requestJson<StateEnvelope>('/api/weighbridge/facilities', { method: 'POST', body: payload }),
+
+  createWeighbridgeTicket: (payload: {
+    facilityId: string;
+    vehicleId: string;
+    routeId?: string | null;
+    grossWeightKg: number;
+    tareWeightKg: number;
+    operatorName?: string;
+    notes?: string;
+  }) =>
+    requestJson<StateEnvelope & { ticket: import('../shared/types').WeighbridgeTicket }>(
+      '/api/weighbridge/tickets',
+      { method: 'POST', body: payload }
+    ),
+
+  // OlibKet 3.0 — Telegram Mini App
+  getTelegramStatus: () =>
+    requestJson<{
+      configured: boolean;
+      botTokenPresent: boolean;
+      statusMessageUz: string;
+    }>('/api/telegram/status'),
+
+  validateTelegramAuth: (initData: string) =>
+    requestJson<{
+      configured: boolean;
+      valid: boolean;
+      errorUz?: string;
+      user?: { id: number; first_name?: string; last_name?: string; username?: string };
+      authDateIso?: string;
+    }>('/api/telegram/auth', { method: 'POST', body: { initData } }),
+
+  // OlibKet 3.0 — Government Integration Readiness
+  getGovIntegrationStatus: () =>
+    requestJson<{
+      tozaMakonConfigured: boolean;
+      endpointConfigured: boolean;
+      tokenConfigured: boolean;
+      connectionState: 'SOZLANMAGAN' | 'ULANISHGA_TAYYOR';
+      disclosureUz: string;
+      documentedAdapters: Array<{
+        id: string;
+        name: string;
+        protocol: string;
+        direction: 'Eksport' | 'Import' | 'IkkiTomonlama';
+        authMechanism: string;
+        payloadSchema: string;
+        status: string;
+      }>;
+    }>('/api/integrations/gov/status'),
+
+  exportGovDataUrl: (scope: 'compliance' | 'routes' | 'weighbridge', format: 'json' | 'csv') =>
+    `/api/integrations/export?scope=${encodeURIComponent(scope)}&format=${encodeURIComponent(format)}`,
+
+  importGovJson: (data: Record<string, unknown>) =>
+    requestJson<StateEnvelope & { importedCount: number }>('/api/integrations/import', {
+      method: 'POST',
+      body: { data },
+    }),
+
+  // OlibKet 3.0 — Enterprise Management
+  createEnterpriseOrg: (payload: {
+    name: string;
+    district: string;
+    licenseCode: string;
+    contactPhone: string;
+    slaTargetPercent: number;
+    subscriptionPlan: 'Pilot' | 'Standart' | 'Korporativ';
+    monthlySaasFeeUzs: number;
+    commercialFeePerSpecialOrderPercent: number;
+  }) =>
+    requestJson<StateEnvelope>('/api/enterprise/organizations', { method: 'POST', body: payload }),
+
+  updateEnterpriseOrg: (
+    orgId: string,
+    payload: {
+      subscriptionPlan?: 'Pilot' | 'Standart' | 'Korporativ';
+      monthlySaasFeeUzs?: number;
+      commercialFeePerSpecialOrderPercent?: number;
+      active?: boolean;
+    }
+  ) =>
+    requestJson<StateEnvelope>(`/api/enterprise/organizations/${encodeURIComponent(orgId)}`, {
+      method: 'PATCH',
+      body: payload,
+    }),
+
+  inviteEnterpriseStaff: (payload: {
+    companyId: string;
+    fullName: string;
+    contact: string;
+    role: import('../shared/types').EnterpriseStaffRole;
+  }) =>
+    requestJson<StateEnvelope>('/api/enterprise/staff/invite', { method: 'POST', body: payload }),
+
+  updateEnterpriseStaff: (
+    staffId: string,
+    payload: {
+      role?: import('../shared/types').EnterpriseStaffRole;
+      status?: 'TaklifQilingan' | 'Faol' | 'BekorQilingan';
+    }
+  ) =>
+    requestJson<StateEnvelope>(`/api/enterprise/staff/${encodeURIComponent(staffId)}`, {
+      method: 'PATCH',
+      body: payload,
+    }),
 };

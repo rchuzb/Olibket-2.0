@@ -5,12 +5,15 @@ import type {
   ContractStatus,
   DataSourceTag,
   DriverAvailability,
+  EnterpriseStaffRole,
+  MaintenanceRecordType,
   RequestStatus,
   RoleId,
   RouteStatus,
   SpecialOrderStatus,
   StopStatus,
   VehicleStatus,
+  WasteImageCategory,
 } from '../shared/types';
 
 export function formatNumber(n: number): string {
@@ -60,6 +63,35 @@ export const VIEW_LABELS: Record<AppViewId, string> = {
   heatmap: 'Mahalla issiqlik xaritasi',
   environment: 'Ekologik ta’sir paneli',
   regional: 'Hududiy monitoring',
+  'control-tower': 'OlibKet boshqaruv minorasi',
+  maintenance: 'Avtopark texnik xizmati',
+  weighbridge: 'Poligon va tarozi nazorati',
+  enterprise: 'Korxona boshqaruvi (SaaS)',
+  telegram: 'Telegram Mini App',
+  'gov-integration': 'Davlat tizimlari integratsiyasi',
+};
+
+export const MAINTENANCE_TYPE_LABELS: Record<MaintenanceRecordType, string> = {
+  RejaliTO: 'Rejali texnik xizmat (TO)',
+  Tamirlash: 'Ta’mirlash',
+  TexnikKorik: 'Texnik ko‘rik',
+  ShinaGidravlika: 'Shina va gidravlika',
+};
+
+export const ENTERPRISE_ROLE_LABELS: Record<EnterpriseStaffRole, string> = {
+  TashkilotAdmini: 'Tashkilot admini',
+  Dispetcher: 'Dispetcher',
+  Haydovchi: 'Haydovchi',
+  Tahlilchi: 'Tahlilchi',
+  Kuzatuvchi: 'Kuzatuvchi',
+};
+
+export const WASTE_IMAGE_CATEGORY_LABELS: Record<WasteImageCategory, string> = {
+  Maishiy: 'Maishiy chiqindi',
+  Qurilish: 'Qurilish chiqindisi',
+  YirikGabarit: 'Yirik gabaritli chiqindi',
+  QaytaIshlanadigan: 'Qayta ishlanadigan',
+  NomalumTekshiruv: 'Noma’lum / tekshiruv talab etiladi',
 };
 
 export const REQUEST_STATUS_LABELS: Record<RequestStatus, string> = {
@@ -143,6 +175,8 @@ export function statusTone(status: string): string {
     case 'HalQilindi':
     case 'Yakunlandi':
     case 'Bosh':
+    case 'Qonuniy':
+    case 'Normal':
       return 'text-emerald-700 font-medium';
     case 'Jarayonda':
     case 'Rejalashtirilgan':
@@ -154,6 +188,8 @@ export function statusTone(status: string): string {
     case 'Zaxira':
     case 'KoribChiqilmoqda':
     case 'Reysdagi':
+    case 'Yaqinlashmoqda':
+    case 'TaklifQilingan':
       return 'text-amber-700 font-medium';
     case 'Buzilgan':
     case 'Tamirda':
@@ -162,6 +198,7 @@ export function statusTone(status: string): string {
     case 'Bajarilmadi':
     case 'Ochiq':
     case 'Toxtatilgan':
+    case 'MuddatiOtgan':
       return 'text-red-700 font-medium';
     default:
       return 'text-slate-600 font-medium';

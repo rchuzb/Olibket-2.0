@@ -6,6 +6,7 @@ export interface EnvironmentalImpactSnapshot {
   emissionsConfig: EmissionsConfig;
   // Measured actuals (HAQIQIY)
   wasteCollectedActualKg: number;
+  weighbridgeActualNetKg: number;
   specialWasteActualKg: number;
   specialWasteOrdersCompleted: number;
   specialWasteOrdersConfirmed: number;
@@ -78,6 +79,7 @@ export function computeEnvironmentalImpact(state: AppState): EnvironmentalImpact
   return {
     emissionsConfig: cfg,
     wasteCollectedActualKg: analytics.actualMeasuredWeightKg,
+    weighbridgeActualNetKg: analytics.weighbridgeActualNetKg,
     specialWasteActualKg,
     specialWasteOrdersCompleted: specialCompletedOrders.length,
     specialWasteOrdersConfirmed,
@@ -94,6 +96,7 @@ export function computeEnvironmentalImpact(state: AppState): EnvironmentalImpact
     serviceCoveragePercent: analytics.serviceCoveragePercent,
     measuredItems: [
       `Haydovchi tomonidan tasdiqlangan maishiy va maxsus chiqindi vazni: ${analytics.actualMeasuredWeightKg.toLocaleString('uz-UZ')} kg (HAQIQIY).`,
+      `Poligon elektron tarozisida tasdiqlangan netto vazn: ${analytics.weighbridgeActualNetKg.toLocaleString('uz-UZ')} kg (HAQIQIY tarozi kvitansiyalari).`,
       `Maxsus chiqindi (qurilish / yirik gabaritli) yakunlangan hajmi: ${specialWasteActualKg.toLocaleString('uz-UZ')} kg (${specialCompletedOrders.length} ta buyurtma).`,
       `Xizmat qamrovi: ${analytics.servedHouseholds} / ${analytics.totalHouseholds} xonadon (${analytics.serviceCoveragePercent}%).`,
     ],
